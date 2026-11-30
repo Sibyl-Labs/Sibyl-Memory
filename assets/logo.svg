@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sibyl Memory">
+  <title>Sibyl Memory</title>
+  <rect width="512" height="512" fill="#f5f1e6"/>
+  <g transform="translate(256 256) scale(1.45) translate(-128 -128)">
+    <g fill="#15110a">
+      <rect x="28" y="56" width="200" height="40" rx="20"/>
+      <rect x="28" y="108" width="200" height="40" rx="20"/>
+      <rect x="28" y="160" width="200" height="40" rx="20"/>
+    </g>
+    <g fill="#f5f1e6">
+      <circle cx="56" cy="76" r="9"/>
+      <circle cx="56" cy="128" r="9"/>
+      <circle cx="56" cy="180" r="9"/>
+    </g>
+    <circle cx="200" cy="76" r="9" fill="#8a6a2a"/>
+  </g>
+</svg>

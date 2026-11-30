@@ -4,6 +4,14 @@ All notable changes to `sibyl-memory-mcp` are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning follows
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Cursor plugin packaging at the repo root, so Grok Bot and Cursor can add Sibyl Memory from
+  their directories: `.cursor-plugin/plugin.json`, `mcp.json` (starts this server with
+  `uvx sibyl-memory-mcp`, no remote URL), a 1:1 logo in `assets/`, and a small
+  `skills/sibyl-memory` skill. No package code changed.
+
 ## [0.4.2] - 2026-11-14
 
 ### Added

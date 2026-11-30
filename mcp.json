@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sibyl-memory": {
+      "command": "uvx",
+      "args": ["sibyl-memory-mcp"]
+    }
+  }
+}

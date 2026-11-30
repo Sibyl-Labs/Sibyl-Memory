@@ -103,6 +103,20 @@ sibyl doctor               # end-to-end check: start, list tools, save, recall, 
 # other MCP clients: sibyl setup --print-config prints a ready mcpServers block
 ```
 
+### Grok Bot and Cursor plugin
+
+This repo is also a Cursor plugin, which Grok Bot can add from its directory. `.cursor-plugin/plugin.json` is the manifest, `mcp.json` starts the MCP server from PyPI with `uvx sibyl-memory-mcp` (no remote URL, nothing to build), and `skills/sibyl-memory/` is a small skill that tells the agent when to recall and save.
+
+After adding the plugin, activate the account once in a terminal:
+
+```bash
+curl -fsSL https://sibyllabs.org/install | sh -s -- --no-setup   # CLI only; the plugin already adds the MCP server
+sibyl init       # free account
+sibyl doctor     # end-to-end check: start, list tools, save, recall, delete a test memory
+```
+
+Without the plugin, `sibyl setup grokbot` wires the same server into `~/.cursor/mcp.json`. Use one or the other, not both.
+
 The Hermes plugin-catalog package lives in `sibyl-memory-hermes/hermes-catalog/`; the catalog listing is pending.
 
 Full documentation at [docs.sibyllabs.org/memory](https://docs.sibyllabs.org/memory/).
