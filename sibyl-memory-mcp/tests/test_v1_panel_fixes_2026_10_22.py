@@ -86,8 +86,11 @@ def test_release_train_versions_and_floors():
         assert got == want, dist
     for pkg in ("sibyl-memory-mcp", "sibyl-memory-hermes", "sibyl-memory-cli"):
         assert _floor(ROOT / pkg / "pyproject.toml", "sibyl-memory-client") == client, pkg
-    assert _floor(ROOT / "sibyl-memory-mcp" / "pyproject.toml", "sibyl-memory-hermes") == hermes
-    assert _floor(ROOT / "sibyl-memory-cli" / "pyproject.toml", "sibyl-memory-hermes") == hermes
+    # Hermes patch releases need not raise the consumer minimum. Check the
+    # train and reject a floor newer than the version in this checkout.
+    for pkg in ("sibyl-memory-mcp", "sibyl-memory-cli"):
+        floor = _floor(ROOT / pkg / "pyproject.toml", "sibyl-memory-hermes")
+        assert floor[:2] == hermes[:2] and floor <= hermes, (pkg, floor, hermes)
     assert _floor(ROOT / "sibyl-memory-cli" / "pyproject.toml", "sibyl-memory-mcp")[:2] == mcp[:2]
 
 
