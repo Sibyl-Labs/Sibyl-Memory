@@ -1583,7 +1583,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     dash = features.get("web_dashboard_url")
 
     print()
-    print(a.section_header("upgrade", subtitle="lift the 5 MB free-tier cap"))
+    from sibyl_memory_client.tiers import free_cap_label
+    print(a.section_header("upgrade", subtitle=f"lift the {free_cap_label()} free-tier cap"))
     print()
     print(a.kv("Account", account_id or "—"))
     print(a.kv("Current tier", _tier_display(current_tier).upper(), value_color="accent"))
@@ -1839,6 +1840,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     ent_info = _gate.status_info(cred_path, refresh=True)
     creds = read_credentials(cred_path) or creds
     tier_shown = _gate.display_tier(ent_info, creds.get("tier"))
+    # Cap cutover 13.4: one zero-delta /check-write for a signed-in Free
+    # account, so the server (and the account page) hold a fresh size and the
+    # tier cache the "Cap change" row reads is current. Never fails status.
+    _status_report_size(Path(args.db).expanduser(), Path(args.tier_cache).expanduser(), creds,
+                        tier_shown, cred_path)
 
     _print_version_row()
 
@@ -1863,20 +1869,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             # measure does not apply to an arbitrary file.
             size = db_path.stat().st_size
             print(a.kv("DB path", str(db_path)))
-            print(a.kv("DB size", f"{size:,} bytes (not a SQLite database)", value_color="err"))
+            print(a.kv("File size", f"{size:,} bytes (not a SQLite database)", value_color="err"))
         else:
-            # B001 (audit #13): report the same WAL-inclusive logical footprint
-            # the cap gate enforces (sibyl_memory_client.storage.db_size_bytes),
-            # not the raw memory.db st_size. The raw file under-reports during a
-            # write burst (committed pages still in memory.db-wal), so the
-            # displayed size/percentage would otherwise disagree with the gate.
-            from sibyl_memory_client.storage import db_size_bytes
-            from sibyl_memory_client._capcheck import FREE_TIER_CAP_BYTES
-            from sibyl_memory_client.tiers import is_paid
+            # Cap cutover (0.8.0): "Memory used" is the figure the cap gate
+            # enforces, stored content bytes summed over every store on this
+            # machine (aggregate_db_size; indexes and free pages never count).
+            # The file size is `sibyl memory check`'s row.
+            from sibyl_memory_client._capcheck import FREE_TIER_CAP_BYTES, aggregate_db_size
+            from sibyl_memory_client.tiers import free_cap_label, is_paid
 
-            size = db_size_bytes(db_path)
+            size = aggregate_db_size(db_path)
             # Panel fix 2026-09-04: the divisor was a hardcoded pre-2026-08-06
-            # 2 MiB; the free cap is FREE_TIER_CAP_BYTES (5 MiB). And a paid
+            # 2 MiB; the free cap is FREE_TIER_CAP_BYTES. And a paid
             # tier has no cap, so no percentage is shown for it.
             tier_now = tier_shown or "free"
             if is_paid(tier_now):
@@ -1884,10 +1888,21 @@ def cmd_status(args: argparse.Namespace) -> int:
                 size_color = "soft"
             else:
                 pct = size / FREE_TIER_CAP_BYTES * 100
-                size_label = f"{size:,} bytes ({size / (1024 * 1024):.2f} MB · {pct:.1f}% of free cap)"
+                size_label = (f"{size:,} bytes ({size / (1024 * 1024):.2f} MB · {pct:.1f}% of "
+                              f"{free_cap_label()} free cap)")
                 size_color = "warn" if pct > 80 else "soft"
             print(a.kv("DB path", str(db_path)))
-            print(a.kv("DB size", size_label, value_color=size_color))
+            print(a.kv("Memory used", size_label, value_color=size_color))
+            if not is_paid(tier_now):
+                used = _cap_change_used(db_path, Path(args.tier_cache).expanduser(), creds)
+                if used is not None:
+                    from sibyl_memory_client.lifecycle.reminders import cap_change_status
+                    print(a.kv("Cap change", cap_change_status(used), value_color="warn"))
+            from . import store_cli as _store
+            arch = _store.archived_summary(
+                db_path, creds.get("tenant_id") or creds.get("account_id") or "default")
+            if arch and arch[0]:
+                print(a.kv("forgotten", _store.forgotten_row(*arch)))
     else:
         print(a.kv("DB path", f"{db_path} (not created)"))
     pre_rows = _default_tenant_hint(db_path, creds)
@@ -2036,6 +2051,67 @@ def cmd_status(args: argparse.Namespace) -> int:
                      "every agent should use")
     _h.handoff(nxt, human=human, later=("sibyl memory adopt",) if pre_rows else ())
     return 0
+
+
+def _status_gate(db_path: Path, tier_cache: Path, creds: dict, cred_path: Path | None = None):
+    """A cap gate over this machine's stores and the status tier cache, with
+    the /check-write call routed through ``http_request`` (the same transport,
+    User-Agent and bearer rule as every other CLI call)."""
+    from sibyl_memory_client._capcheck import CapGate, TierCache, aggregate_db_size
+    from sibyl_memory_client.exceptions import TierAuthError, TierVerificationError
+
+    def _check(url: str, payload: dict, timeout: float = 4.0) -> dict:
+        try:
+            return http_request("POST", "/api/plugin/check-write", body=payload, timeout=timeout)
+        except HttpError as e:
+            if e.status in (401, 403):
+                err = TierAuthError(f"check-write refused ({e.status})")
+                err.server_code = e.code
+                raise err from e
+            raise TierVerificationError(f"check-write unreachable ({e.status})") from e
+
+    ent = None
+    if cred_path is not None:
+        try:
+            from sibyl_memory_client._entitlement import EntitlementGate
+            ent = EntitlementGate(cred_path, allow_refresh=False)
+        except Exception:
+            ent = None
+    return CapGate(
+        account_id=creds.get("account_id"), session_token=creds.get("session_token"),
+        db_size_fn=lambda: aggregate_db_size(db_path), local_tier_hint=creds.get("tier") or "free",
+        cache=TierCache(tier_cache), check_fn=_check,
+        entitlement_tier_fn=(lambda: ent.tier) if ent is not None else None,
+        entitlement_token_fn=(lambda: ent.token) if ent is not None else None,
+        entitlement_now_fn=(lambda: ent.server_now) if ent is not None else None,
+        entitlement_cap_fn=(lambda: ent.cap_bytes) if ent is not None else None)
+
+
+def _status_report_size(db_path: Path, tier_cache: Path, creds: dict, tier_shown: Any,
+                        cred_path: Path) -> None:
+    """One zero-delta /check-write for a signed-in Free account (cap cutover
+    13.4). Skipped for paid, for a missing store and without a session."""
+    try:
+        from sibyl_memory_client.tiers import is_paid
+        if is_paid(tier_shown or "free") or not db_path.exists() or not is_sqlite_db(db_path):
+            return
+        if not (creds.get("account_id") and creds.get("session_token")):
+            return
+        _status_gate(db_path, tier_cache, creds, cred_path).report_size()
+    except Exception:
+        return
+
+
+def _cap_change_used(db_path: Path, tier_cache: Path, creds: dict) -> int | None:
+    """Stored bytes when the "Cap change" row applies (in the grace window on
+    the server's word, over the final cap), else None. Unthrottled and not
+    affected by ``sibyl reminders cap off``."""
+    try:
+        if not tier_cache.exists():
+            return None
+        return _status_gate(db_path, tier_cache, creds).cap_change_due()
+    except Exception:
+        return None
 
 
 def _adopt_after_sign_in(db_path: Path, cred_path: Path) -> bool:
@@ -3061,7 +3137,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     home = Path.home()
     cwd = Path.cwd()
     db_path = Path(args.db).expanduser()
-    backup_parent = Path(args.backup_dir).expanduser() if getattr(args, "backup_dir", None) else home
+    # W3 (2026-12-07): default under the plugin home, private (0700/0600).
+    backup_parent = (Path(args.backup_dir).expanduser() if getattr(args, "backup_dir", None)
+                     else M.default_backup_parent(home))
 
     print()
     print(bold("Sibyl Memory — guided migration"))
@@ -3249,7 +3327,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_emc.set_defaults(func=cmd_email)
     p_em.set_defaults(func=cmd_email)
 
-    p_st = sub.add_parser("status", help="Show local + server tier / DB stats")
+    p_st = sub.add_parser("status", help="Show local + server tier and memory used")
     p_st.set_defaults(func=cmd_status)
 
     p_who = sub.add_parser("whoami", help="One-line account summary (masked by default)")
@@ -3289,7 +3367,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Skip harness checks: server round trip only")
     p_doc.set_defaults(func=cmd_doctor)
 
-    p_mem = sub.add_parser("memory", help="Inspect your memory store (list / search / recall / neighbors), or adopt memory from before sign-in")
+    p_mem = sub.add_parser("memory", help="Inspect your memory store (list / search / recall / neighbors), "
+                                          "adopt memory from before sign-in, check, back up, restore "
+                                          "and compact it (check / backup / backups / restore / compact; "
+                                          "to erase a memory for good, delete it, then compact)")
     mem_sub = p_mem.add_subparsers(dest="mem_cmd")
     p_ml = mem_sub.add_parser("list", help="List entities (optionally filtered by category)")
     p_ml.add_argument("category", nargs="?", default=None, help="Optional category to filter by")
@@ -3326,6 +3407,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ma.add_argument("--yes", action="store_true",
                       help="Do not ask when this store also holds another account's memory")
     p_ma.set_defaults(func=cmd_memory)
+    # W7 (2026-12-07): store maintenance, no account and no network needed.
+    from . import store_cli as _store
+    _store.add_parsers(mem_sub, cmd_memory)
     p_mem.set_defaults(func=cmd_memory)
 
     p_update = sub.add_parser(
@@ -3396,7 +3480,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_migrate.add_argument(
         "--backup-dir", default=None,
-        help="Where to write the timestamped backup (default: your home directory)",
+        help="Where to write the timestamped backup (default: ~/.sibyl-memory/backups/migrate; always private)",
     )
     p_migrate.add_argument(
         "--no-debloat", action="store_true",
@@ -3502,8 +3586,12 @@ def build_parser() -> argparse.ArgumentParser:
                                             "at once) and refresh the procedures, shims and hooks"))
     p_ref.set_defaults(func=_lc.cmd_refresh)
 
-    p_rem = sub.add_parser("reminders", help="Save and debloat reminders: on, off, or quiet (Pro reports)")
-    p_rem.add_argument("state", nargs="?", choices=["on", "off", "quiet", "status"], default="status")
+    p_rem = sub.add_parser("reminders", help=("Save and debloat reminders: on, off, or quiet (Pro reports); "
+                                              "`reminders cap off|on` stops or restores the daily "
+                                              "cap-change notice"))
+    p_rem.add_argument("state", nargs="?", choices=["on", "off", "quiet", "status", "cap"], default="status")
+    p_rem.add_argument("value", nargs="?", choices=["on", "off"], default=None,
+                       help="With `cap`: off stops the daily cap-change notice on this computer, on restores it")
     p_rem.set_defaults(func=_lc.cmd_reminders)
 
     p_hook = sub.add_parser("hook", help="Claude Code hook entry point (installed by sibyl setup; not for manual use)")
@@ -3530,11 +3618,26 @@ def cmd_memory(args: argparse.Namespace) -> int:
     from sibyl_memory_client.verdicts import refine_zero
 
     db_path = Path(args.db).expanduser()
+    # W7 (2026-12-07): check / backup / backups / restore / compact work on the
+    # Storage level (no account, no network) and must reach a damaged file, so
+    # they are dispatched before the existence and database checks below.
+    from . import store_cli as _store
+    if getattr(args, "mem_cmd", None) in _store.STORE_COMMANDS:
+        return _store.dispatch(args, db_path)
     print()
     if not db_path.exists():
         print(a.warn_line(f"No memory store at {db_path}."))
         print(a.dim("  Run `sibyl status` to see every store on this machine."))
         _h.handoff("sibyl status")
+        return 1
+    try:
+        nonempty = db_path.stat().st_size > 0
+    except OSError:
+        nonempty = False
+    if nonempty and not is_sqlite_db(db_path):
+        print(a.warn_line(f"{db_path} is not a readable memory database."))
+        print(a.dim("  `sibyl memory check` tells you whether it is damaged; nothing was changed."))
+        _h.handoff(_store._sib(db_path, "memory check"))
         return 1
     if getattr(args, "mem_cmd", None) == "adopt":
         return _cmd_memory_adopt(args, db_path)
@@ -3555,8 +3658,25 @@ def cmd_memory(args: argparse.Namespace) -> int:
     # config) and passes no account ids, so it never calls the network. Agents
     # (MCP, hermes, langgraph) stay gated.
     from sibyl_memory_client.testing import NullEntitlementGate
-    client = MemoryClient.local(path=db_path, tenant_id=tenant_id,
-                                entitlement_gate=NullEntitlementGate())
+    from sibyl_memory_client.exceptions import StoreCorruptError
+    try:
+        client = MemoryClient.local(path=db_path, tenant_id=tenant_id,
+                                    entitlement_gate=NullEntitlementGate())
+        return _cmd_memory_read(args, client, cred_arg, db_path)
+    except StoreCorruptError as e:
+        # W7: a damaged file is a typed stop with the recovery path, never a traceback.
+        print(a.warn_line(str(e)))
+        print(a.dim(f"  {e.recovery}"))
+        _h.handoff(_store._sib(db_path, "memory check"))
+        return 1
+
+
+def _cmd_memory_read(args: argparse.Namespace, client: Any, cred_arg: str,
+                     db_path: Path | None = None) -> int:
+    from sibyl_memory_client.verdicts import refine_zero
+    from .store_cli import _sib
+    db_path = Path(db_path) if db_path is not None else Path(client.storage.db_path)
+    list_cmd = _sib(db_path, "memory list")
     signin_later: tuple = ()
     if not _gate.has_account_access(Path(cred_arg).expanduser()):
         print(a.dim(_gate.NO_ACCOUNT_MEMORY_LINE))
@@ -3566,14 +3686,22 @@ def cmd_memory(args: argparse.Namespace) -> int:
         rows = client.list_entities(category=args.category, limit=args.limit)
         if not rows:
             print(a.dim("(no entities)"))
-            _h.handoff("done", later=signin_later)
-            return 0
-        print(a.eyebrow(f"entities ({len(rows)})"))
+        else:
+            print(a.eyebrow(f"entities ({len(rows)})"))
         for r in rows:
             # CLI-7: tolerate SDK rows missing category/name keys.
             cat = r.get("category", "?")
             name = r.get("name", "?")
             print(a.kv(f"{cat}/{name}", r.get("status") or "-"))
+        # R13: the rows that could be read are printed; a damaged store still
+        # exits nonzero and says how to repair it.
+        from sibyl_memory_client import check_store
+        from .store_cli import damage_line
+        chk = check_store(db_path)
+        if not chk.get("ok") and db_path.exists():
+            print(a.err_line(damage_line(chk)))
+            _h.handoff(_sib(db_path, "memory check"), later=signin_later)
+            return 1
         _h.handoff("done", later=signin_later)
         return 0
     if op == "search":
@@ -3605,7 +3733,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
             ent = client.get_entity(args.category, args.name)
         except Exception as e:
             print(a.warn_line(str(e)))
-            _h.handoff("sibyl memory list", later=signin_later)
+            _h.handoff(list_cmd, later=signin_later)
             return 1
         # CLI-7: tolerate SDK rows missing category/name keys.
         print(a.eyebrow(f"{ent.get('category', args.category)}/{ent.get('name', args.name)}"))
@@ -3617,8 +3745,9 @@ def cmd_memory(args: argparse.Namespace) -> int:
         return 0
     if op == "neighbors":
         return _cmd_memory_neighbors(args, client, signin_later)
-    print(a.warn_line("Usage: sibyl memory {list|search|recall|neighbors|adopt} ..."))
-    _h.handoff("sibyl memory list", later=signin_later)
+    print(a.warn_line("Usage: sibyl memory {list|search|recall|neighbors|adopt|check|backup|"
+                      "backups|restore|compact} ..."))
+    _h.handoff(list_cmd, later=signin_later)
     return 1
 
 
@@ -3635,7 +3764,8 @@ def _cmd_memory_neighbors(args: argparse.Namespace, client: Any, signin_later: t
                                tier=args.tier, limit=args.limit, cursor=args.cursor)
     except Exception as e:
         print(a.warn_line(str(e)))
-        _h.handoff("sibyl memory list", later=signin_later)
+        from .store_cli import _sib
+        _h.handoff(_sib(Path(client.storage.db_path), "memory list"), later=signin_later)
         return 1
     deg = res.get("degree") or {}
     label = (f"{node['category']}/{node['key']}" if node["tier"] == "entity"
@@ -3753,6 +3883,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print(red("\nInterrupted."))
         return 130
+    finally:
+        # A command that wrote memory may carry the daily cap-change line
+        # (cap cutover 13.4), on stderr after the command's own output.
+        try:
+            from . import lifecycle_cli as _lcn
+            _lcn.emit_cap_notice()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

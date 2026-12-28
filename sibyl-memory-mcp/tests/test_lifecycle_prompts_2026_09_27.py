@@ -222,10 +222,14 @@ def test_21_pro_propose_default_reports_a_digest_and_changes_nothing(entitled_te
     _age(f)
     write_entitlement(entitled_test_home, test_signer.mint(tier="pro", cap=None, src="pro"))
     _mcp, h = _server()
-    _call(h, "memory_list", {})
+    # The start run is a daemon thread: when it finishes before the first
+    # result is built, its report rides on that first result, else on the
+    # next one. Either is correct; the report is given exactly once.
+    _is_err, first = _call(h, "memory_list", {})
     server._LIFECYCLE.join(10)
-    is_err, text = _call(h, "memory_list", {})
-    assert "would move to memory" in json.loads(text)["notice"]
+    _is_err, second = _call(h, "memory_list", {})
+    notices = [json.loads(t).get("notice") or "" for t in (first, second)]
+    assert sum("would move to memory" in n for n in notices) == 1, notices
     assert f.read_text() == CURRENT + HIST
 
 

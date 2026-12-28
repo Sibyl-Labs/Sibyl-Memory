@@ -4,6 +4,35 @@ All notable changes to `sibyl-memory-hermes` are recorded here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning
 follows [SemVer](https://semver.org/).
 
+## [0.6.2] - 2026-12-08
+
+Panel review release. Requires `sibyl-memory-client>=0.11.0`.
+
+### Security
+- The per-turn journal (`sync_turn`, `on_pre_compress`, `on_delegation`, all through
+  `save_context`) masks credential-looking values (`[redacted:<kind>:<last4>]`) before storing,
+  always: no model chose to store that text. This is the only write path in Sibyl Memory that
+  changes stored text; `sibyl_remember` and the provider's `remember`, `set_state` and
+  `set_reference` store values as given.
+- Every read (the prefetch block, `sibyl_search`, `sibyl_recall`, `sibyl_list` and the provider's
+  reads) returns credentials masked, because the client masks every read. The adapter has no
+  masking code of its own.
+
+### Fixed
+- The catalog manifest (`hermes-catalog/plugin.yaml`) asked for `sibyl-memory-client<0.11`
+  while this release needs 0.11.0. It now declares `sibyl-memory-hermes>=0.6.2,<0.7` and
+  `sibyl-memory-client>=0.11.0,<0.12`.
+
+### Added
+- The daily cap-change notice (until January 15, 2027, for a Free account that existed before this release
+  and holds more than 1.5 MB) is the adapter's lifecycle line (logged, and on the prefetch block)
+  at most once a day across every agent on the computer. `sibyl reminders cap off` stops it.
+
+### Changed
+- Plugin manifest version bumped to 0.6.2.
+- README: the free cap is stored content, forgotten memories count until `sibyl memory purge`,
+  and the window sentence; the catalog's network table says stored memory size.
+
 ## [0.6.1] - 2026-11-19
 
 Documentation release. No code changes.

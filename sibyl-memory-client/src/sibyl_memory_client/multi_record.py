@@ -67,6 +67,7 @@ from .verdicts import (
     gated_verdict,
     negation_abstain_verdict,
     no_match_verdict,
+    refused_secret_verdict,
     stamp,
     store_is_empty,
 )
@@ -611,6 +612,13 @@ def _merge_stage0(client, name_hits, rows, query: str, limit: int):
     return (named + text)[:max(int(limit), 0)]
 
 
+def _engine_token(folded: str, query: str) -> str:
+    """The query token as the engine names it in a verdict, for a token the
+    read gate reported in folded form."""
+    from .shadow import fold_py
+    return next((t for t in _significant_tokens(query) if fold_py(t) == folded), folded)
+
+
 def multi_record_search(client, query: str, *, limit: int = 10,
                          corpus_n: int | None = None,
                          diagnostics: dict | None = None,
@@ -717,6 +725,15 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     # ("The Who") has no significant token and would exit below with nothing.
     name_finder = getattr(client, "_name_matches", None)
     name_hits = name_finder(query) if name_finder is not None else []
+    # R2 at recall (P0, 2026-12-14): a row hidden for this query (it holds a
+    # credential and some query token is not visible in its masked rendering)
+    # is removed HERE, before it can be counted, scored, merged or blamed, and
+    # in stage 1 below through `_recall_visible`. Nothing downstream (df,
+    # coverage, gate counters, verdict code, the ranked fallback) can then
+    # tell such a row from one that never matched.
+    visible = getattr(client, "_visible_rows", None)
+    if visible is not None and name_hits:
+        name_hits = visible(query, name_hits)
     tokens_total = 0
     tokens_scored = 0
     candidates = 0
@@ -764,6 +781,20 @@ def multi_record_search(client, query: str, *, limit: int = 10,
                 [], query, limit)
         else:
             rows = [_tag_text(r) for r in rows]
+        # R1/R2: the client's search exit gate (mask, drop the snippet of a row
+        # holding a credential, keep it only when every query token is
+        # visible). A zero made here reads exactly like a token nothing
+        # supports, so it does not confirm a fragment of a masked key.
+        gate = getattr(client, "_gate_hits", None)
+        if gate is not None and rows:
+            rows, dropped = gate(query, rows)
+            if dropped and not rows:
+                verdict = abstained_on_verdict(_engine_token(dropped[0], query))
+                verdict.gates = gates
+                verdict.tokens_total = tokens_total
+                verdict.candidates = None
+                verdict.dropped_function = list(dropped_function)
+                verdict.tokens_scored = 0
         decorate = getattr(client, "_decorate_hits", None)
         deco_info: dict = {}
         if decorate is not None and rows:
@@ -818,6 +849,12 @@ def multi_record_search(client, query: str, *, limit: int = 10,
             diagnostics["verdict"] = v.as_dict()
         return out
 
+    refuses = getattr(client, "_refuses", None)
+    if refuses is not None and refuses(query):
+        # R2: a query holding a credential is never answered (stage 0's name
+        # hits included).
+        name_hits = []
+        return _finish([], refused_secret_verdict())
     toks = _significant_tokens(query)
     original_toks: list = []
     if not toks:
@@ -852,12 +889,15 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     # A client without the primitive (an older or duck-typed client) keeps the
     # 0.9.0 path: `search()` per token, df = len(hits).
     depth = recall_depth(corpus_n)
+    recall_vis = getattr(client, "_recall_visible", None)
     recall = getattr(client, "_recall_token", None)
     cand: dict = {}
     df: dict = {}
     tier_kw = {} if scope_tiers is None else {"tiers": scope_tiers}
     for t in toks:
-        if recall is not None:
+        if recall_vis is not None:
+            hits, df[t] = recall_vis(t, query, limit=depth, **tier_kw)
+        elif recall is not None:
             hits, df[t] = recall(t, limit=depth, **tier_kw)
         else:
             hits = client.search(t, limit=depth, **tier_kw)
@@ -1077,8 +1117,11 @@ def multi_record_search(client, query: str, *, limit: int = 10,
         if ranked_fn is not None:
             have = {(h.get("tier"), h.get("key"), h.get("category")) for h in result}
             gated_rows = len(result)
-            extra = ranked_fn(toks, limit=limit - len(result), tiers=scope_tiers, exclude=have,
-                              exclude_categories=_flags.csv("SIBYL_MEMORY_RANKED_EXCLUDE_CATEGORIES"))
+            want = limit - len(result)
+            fill = getattr(client, "_visible_fill", None)
+            fetch = (lambda n: ranked_fn(toks, limit=n, tiers=scope_tiers, exclude=have,
+                     exclude_categories=_flags.csv("SIBYL_MEMORY_RANKED_EXCLUDE_CATEGORIES")))
+            extra = fill(fetch, query, want) if fill is not None else fetch(want)
             ranked_n = len(extra)
             result = list(result) + extra
     if not scored and dominant is not None:

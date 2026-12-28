@@ -132,6 +132,25 @@ def _snapshot(db: Path, cols: dict[str, list[str]] | None = None):
         con.close()
 
 
+_DERIVED_PREFIXES = ("entities_fts_", "state_documents_fts_", "reference_documents_fts_",
+                     "journal_events_fts_", "search_shadow_")
+
+
+def _base(snap: dict) -> dict:
+    """Base tables only. Since v7 (0.11.0, 2026-12-07) the first open rebuilds
+    the search shadow into its new storage shape (SHADOW_MARKER 7), so the
+    derived index tables (FTS5 backing tables and search_shadow_map) change on
+    upgrade by design; the invariant is about base-table rows."""
+    return {k: v for k, v in snap.items() if not k.startswith(_DERIVED_PREFIXES)}
+
+
+def _same_base(after: dict, before: dict) -> bool:
+    """Every base table of ``before`` is byte-identical in ``after``; tables
+    added by the upgrade are allowed."""
+    a, b = _base(after), _base(before)
+    return {k: a.get(k) for k in b} == b
+
+
 def _eligible(db: Path) -> set[tuple]:
     con = _ro(db)
     try:
@@ -165,11 +184,13 @@ def test_upgrade_adds_links_and_rewrites_nothing(store, client_090) -> None:
 
     _open(store)
     after, _, v_after, uv_after, has_links = _snapshot(store, cols)
-    assert after == before                                     # no base-table row rewritten
-    assert uv_after == uv_before
+    assert _same_base(after, before)                           # no base-table row rewritten
+    # v7 (2026-12-07): the one-time shadow rebuild stamps SHADOW_MARKER 7.
+    from sibyl_memory_client.shadow import SHADOW_MARKER
+    assert uv_after == max(uv_before, SHADOW_MARKER)
     assert has_links
     assert v_after[:5] == v_before                             # rows 1..5 untouched
-    assert [v for v, _ in v_after] == [1, 2, 3, 4, 5, 6]
+    assert [v for v, _ in v_after][:6] == [1, 2, 3, 4, 5, 6]
     receipt = json.loads(v_after[5][1].split("Migration receipt: ", 1)[1])
     con = _ro(store)
     try:
@@ -215,9 +236,10 @@ def test_crash_inside_the_copy_rolls_back(store, monkeypatch) -> None:
     with pytest.raises(SchemaError):
         _open(store)
     snap = _snapshot(store, cols)
-    assert snap[0] == before and snap[2] == v_before and snap[3] == uv_before
+    assert _same_base(snap[0], before) and snap[2] == v_before and snap[3] == uv_before
     assert snap[4] is False                                    # no memory_links table
     monkeypatch.setattr(_links, "_copy_entity_relations", real)
     _open(store)
     after, _, v_after, _, has_links = _snapshot(store, cols)
-    assert has_links and [v for v, _ in v_after] == [1, 2, 3, 4, 5, 6] and after == before
+    assert has_links and [v for v, _ in v_after][:6] == [1, 2, 3, 4, 5, 6]
+    assert _same_base(after, before)

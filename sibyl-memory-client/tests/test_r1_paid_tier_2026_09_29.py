@@ -204,12 +204,26 @@ def _drive(n: ProcessNotices, minutes: int, start: float) -> float:
     return t
 
 
+def _same_day_window(now: float, *, before: float, after: float) -> float:
+    """`now`, moved so that [now - before, now + after] lies inside one local day."""
+    lt = time.localtime(now)
+    into_day = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+    if into_day < before + 60:
+        return now + (before + 60 - into_day)
+    if into_day > 86400 - after - 60:
+        return now - (into_day - (86400 - after - 60))
+    return now
+
+
 def test_process_notice_once_per_interval_and_free_never(tmp_path, entitle_as):
     home = Path.home()
     client = _client(tmp_path)
     client.enable_lifecycle_counting(home)
     tid = client.get_tenant()
-    now = time.time()
+    # nudges_today is a per-local-day counter, and the turns below run from
+    # two hours before `now` to a few minutes after it. Keep that window inside
+    # one local day (this test failed between 00:00 and 02:00 local time).
+    now = _same_day_window(time.time(), before=7200, after=600)
     n = ProcessNotices("mcp")
     n.started_at = now - 7200
     _bump(home, tid, 2)

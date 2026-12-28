@@ -100,10 +100,12 @@ def test_cap2_single_near_cap_write_that_would_exceed_is_rejected(tmp_path: Path
     db = tmp_path / "memory.db"
     storage = Storage(str(db))
 
-    # A fresh schema DB already occupies a baseline (FTS5 tables etc). Set the
-    # cap a fixed margin ABOVE that baseline so a handful of writes commit and a
-    # later write is the one that tips the absolute footprint over.
+    # W5 (2026-12-07): the cap charges stored content bytes (usage counter),
+    # so a fresh store measures 0 and the indexes never count. Set the cap a
+    # fixed margin above that baseline so a handful of writes commit and a later
+    # write is the one that tips the absolute content footprint over.
     baseline = db_size_bytes(db)
+    assert baseline == 0
     cap = baseline + 60 * 1024
 
     # A free gate whose db_size_fn under-reports (returns 0) so the PRE-write
@@ -138,9 +140,10 @@ def test_cap2_single_near_cap_write_that_would_exceed_is_rejected(tmp_path: Path
     assert committed_sizes, "no write committed before rejection"
     # The pre-write delta estimate said 'plenty of room' (db_size_fn=0), so the
     # ONLY thing that can have rejected the write is the in-transaction CAP-2
-    # absolute-footprint recheck. The COMMITTED footprint never exceeds the cap
-    # (the over-cap write rolled back) — bounded by cap + ~one page of slack.
-    assert max(committed_sizes) <= cap + 8192, max(committed_sizes)
+    # absolute-footprint recheck. The COMMITTED content never exceeds the cap
+    # (the over-cap write rolled back). Content bytes are exact: no page slack.
+    assert max(committed_sizes) <= cap, max(committed_sizes)
+    assert max(committed_sizes) > cap - 2 * 4200, max(committed_sizes)
 
 
 def test_cap2_in_txn_recheck_makes_no_network_call(tmp_path: Path) -> None:
@@ -152,7 +155,8 @@ def test_cap2_in_txn_recheck_makes_no_network_call(tmp_path: Path) -> None:
     import time
     db = tmp_path / "memory.db"
     storage = Storage(str(db))
-    baseline = db_size_bytes(db)
+    baseline = db_size_bytes(db)          # W5: content bytes, 0 on a fresh store
+    assert baseline == 0
     cap = baseline + 60 * 1024
 
     calls = {"n": 0}
@@ -186,7 +190,7 @@ def test_cap2_in_txn_recheck_makes_no_network_call(tmp_path: Path) -> None:
             committed.append(db_size_bytes(db))
 
     assert committed, "no write committed before rejection"
-    assert max(committed) <= cap + 8192, max(committed)
+    assert max(committed) <= cap, max(committed)
     # The fix: the in-transaction recheck never touched the network.
     assert calls["n"] == 0, f"in-txn recheck made {calls['n']} network call(s)"
 
@@ -460,8 +464,9 @@ def test_core8_init_rejects_control_char_tenant(tmp_path: Path) -> None:
 # ======================================================================
 
 def test_core9_archive_entity_still_works_under_cap(tmp_path: Path) -> None:
-    """archive_entity now reads/sizes/checks/writes in one transaction. Verify
-    the happy path still archives correctly (the TOCTOU close is structural)."""
+    """archive_entity reads and writes in one transaction. Since W5
+    (2026-12-07) archiving is never cap-checked (archived rows are not metered,
+    so archiving frees room); verify the happy path still archives correctly."""
     c = MemoryClient.local(tmp_path / "memory.db", tenant_id="qa")
     c.set_entity("notes", "to-archive", {"text": "bye"})
     res = c.archive_entity("notes", "to-archive", reason="cleanup")

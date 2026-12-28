@@ -33,7 +33,7 @@ Signed out, the plugin still loads and each tool answers with the next step (`si
 | Call | When | Sends |
 | --- | --- | --- |
 | `POST /api/plugin/entitlement` | When your plan token is due for refresh (about daily) | Account id, client version, OS family; your session token as the bearer |
-| `POST /api/plugin/check-write` | Before a write when the cached plan check has lapsed, to apply your plan's storage cap | Account id, session token, current and proposed database size in bytes, and your signed plan token |
+| `POST /api/plugin/check-write` | Before a write when the cached plan check has lapsed, to apply your plan's storage cap; and on every `sibyl status` run for a signed-in Free account (a zero-size check that reports your stored memory size, so your account page shows it) | Account id, session token, current and proposed stored memory size in bytes, and your signed plan token |
 | `POST /api/plugin/heartbeat` | Only if you opt in with `SIBYL_MEMORY_TELEMETRY=1`: every 15 operations or 10 minutes of activity, and at exit | Account id and a count of memory operations, no content. **Off by default in Hermes.** |
 
 The check-write call (and the heartbeat, when on) also carry your session token as the bearer and your plan

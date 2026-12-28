@@ -10,19 +10,21 @@ re-learning the model.
 from __future__ import annotations
 
 import functools
+import json
 import re
 import logging
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import _links
+from . import redact as _redact
 from . import tiers as _tiers  # shared tier module (search code uses a `tiers` parameter)
-from .exceptions import NotFoundError, StorageError, TenantError, ValidationError
+from .exceptions import NotFoundError, ShadowHealedError, StorageError, TenantError, ValidationError
 from .storage import Storage, db_size_bytes, dumps, loads, new_id, _utc_now_iso
-from .verdicts import SearchResults, no_match_verdict, ok_verdict, stamp
+from .verdicts import SearchResults, no_match_verdict, ok_verdict, refused_secret_verdict, stamp
 
 _log = logging.getLogger(__name__)
 
@@ -397,6 +399,83 @@ def _load_sql(prep_only: bool) -> dict[str, str]:
     }
 
 
+# R2 recall gate (P0, 2026-12-14): per tier, the base table, the stored
+# columns a search hit renders, and the hit's key and category. ``_flag_sql``
+# keeps only rows whose stored text holds a
+# ``redact.RAW_HINT_WORDS`` word (``redact.may_hold_secret``, registered as a
+# SQL function per call), the only rows the masker can change, so every other
+# row skips the decode and the mask.
+_FLAG_SQL = {
+    "entity": ("entities", ("name", "category", "body"), "name", "category"),
+    "state": ("state_documents", ("document_key", "body"), "document_key", "NULL"),
+    "reference": ("reference_documents", ("doc_key", "body"), "doc_key", "NULL"),
+    "journal": ("journal_events", ("id", "evaluated", "acted", "forward", "extra"),
+                "id", "NULL"),
+}
+_FLAG_TS = {"entity": "updated_at", "state": "updated_at",
+            "reference": "updated_at", "journal": "ts"}
+
+
+def _flag_sql(cols) -> str:
+    return "sibyl_may_hold(" + ", ".join(cols) + ")"
+
+
+def _sql_may_hold(*vals) -> int:
+    return int(_redact.may_hold_secret(
+        " ".join(v for v in vals if isinstance(v, str)).lower()))
+
+
+_FLAG_CACHE_MAX = 200_000
+
+# archive_entity keeps at most this many characters of ``reason`` (metered).
+ARCHIVE_REASON_MAX = 200
+
+
+def _register_may_hold(conn: sqlite3.Connection) -> None:
+    conn.create_function("sibyl_may_hold", -1, _sql_may_hold, deterministic=True)
+
+
+def _ident(h: dict) -> tuple:
+    return (h.get("tier"), h.get("key"), h.get("category"))
+
+
+def _vis_tokens(query: str) -> list[str]:
+    from .shadow import fold_py
+    return [fold_py(t) for t in _match_tokens(query)]
+
+
+# Fields of a hit that are part of the stored record. rank, snippet and the
+# match tag are search artefacts: they are left out of the visibility test so
+# a recall-time row (no snippet, no rank) and the returned hit get one answer.
+_HAY_FIELDS = ("tier", "key", "category", "body", "ts")
+
+
+def _mask_visible(hit: Any, toks: list[str]) -> tuple[Any, str | None]:
+    """``(masked hit, first query token not visible in it)``; the token is None
+    when the hit holds no credential or shows every token."""
+    m, counts = _redact.mask_counts(hit)
+    if counts and isinstance(m, dict):
+        if "snippet" in m:
+            m["snippet"] = None
+        src = ({k: m.get(k) for k in _HAY_FIELDS} if "tier" in m
+               else {k: v for k, v in m.items() if k not in ("rank", "snippet")})
+        from .shadow import fold_py
+        hay = fold_py(json.dumps(src, ensure_ascii=False, default=str))
+        return m, next((t for t in toks if t not in hay), None)
+    return m, None
+
+
+def _hit_may_hold(h: dict) -> bool:
+    """Cheap prefilter for a hydrated hit: can the masker change anything?"""
+    try:
+        src = ([h.get(k) for k in ("key", "category", "body", "snippet")]
+               if "tier" in h else h)
+        raw = json.dumps(src, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return True
+    return _redact.may_hold_secret(raw.lower())
+
+
 # ----------------------------------------------------------------------
 # FTS5 query sanitization
 # ----------------------------------------------------------------------
@@ -738,11 +817,15 @@ def _unshortened_single_token(query: str) -> bool:
     return len(terms) == 1 and not terms[0][1]
 
 
-# F5 (red-team 2026-06-17): sanity ceiling on a single serialized body. The 5 MB
+# F5 (red-team 2026-06-17): sanity ceiling on a single serialized body. The free
 # free cap bounds TOTAL memory, but one oversized value still floods agent context
 # on recall/search. This high ceiling rejects only pathological single values;
 # per-hit search output is additionally truncated at the tool boundary (adapter).
 _MAX_BODY_BYTES = 1024 * 1024  # 1 MiB per single memory value
+
+
+_ISO_TS = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?"
+                     r"(?:Z|[+-]\d{2}:?\d{2})?)?$")
 
 
 def _check_json(payload: Any, field: str = "body") -> str:
@@ -891,6 +974,21 @@ def _track_op(kind: str):
     return deco
 
 
+def _retry_after_heal(fn):
+    """W6 (2026-12-07): retry a write once after the storage layer rebuilt a
+    search shadow this SQLite could not construct (``ShadowHealedError``). Only
+    that error is retried, and only once; everything else propagates as is.
+    Applied OUTSIDE ``_track_op`` so the retried call is gated and counted like
+    any other call."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except ShadowHealedError:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 def _gate_only(kind: str):
     """The account gate of ``_track_op`` without the usage heartbeat.
 
@@ -938,6 +1036,10 @@ def _note_lifecycle_write(client: Any, kind: str, args: tuple, kwargs: dict) -> 
     home = getattr(client, "_lifecycle_home", None)
     if home is None:
         return
+    try:
+        client._lifecycle_writes = int(getattr(client, "_lifecycle_writes", 0) or 0) + 1
+    except Exception:
+        pass
     try:
         from .lifecycle import state as _lc
         tid = getattr(client, "_tenant_id", "") or ""
@@ -1023,8 +1125,14 @@ class MemoryClient:
         credentials_path: str | Path | None = None,
         entitlement_gate: Any = None,
         telemetry: bool | None = None,
+        mask_reads: bool = True,
     ) -> None:
         self._storage = storage
+        # R1 (0.11.0): every public read returns through redact.mask (the read
+        # gate below). False is for an SDK caller that uses the store as an
+        # application key-value store and needs exact round-trips; it is never
+        # read from the environment and no plugin surface passes it.
+        self.mask_reads = bool(mask_reads)
         # CORE-8: validate the tenant_id at construction too (set_tenant guards
         # the runtime switch; this guards the initial value). Re-raise as
         # TenantError for a consistent failure mode.
@@ -1044,6 +1152,9 @@ class MemoryClient:
         self._adoption_notice: str | None = None
         # Save-reminder write counting: off until a plugin surface enables it.
         self._lifecycle_home: Path | None = None
+        # Successful writes this client counted (the CLI's daily cap-change line
+        # follows a write only).
+        self._lifecycle_writes = 0
 
         # ACCOUNT GATE (0.9.0, spec account-gated 3.1). Built from the
         # credentials file the caller loaded (default ~/.sibyl-memory/
@@ -1068,7 +1179,7 @@ class MemoryClient:
         except Exception:
             pass
 
-        # Cap gate: enforces the 5 MB free-tier cap with server-authoritative
+        # Cap gate: enforces the free-tier cap with server-authoritative
         # tier verification at the boundary. See _capcheck.py for the design.
         if cap_gate is None:
             from ._capcheck import CapGate, TierCache, aggregate_db_size
@@ -1084,7 +1195,10 @@ class MemoryClient:
                 # alone under-counts writes still sitting in memory.db-wal
                 # during a burst), so this composes with CAP-1 rather than
                 # regressing it.
-                db_size_fn=lambda: aggregate_db_size(storage.db_path),
+                # R10: the primary store is sized on this client's open
+                # connection (a counter read), never a fresh connection.
+                db_size_fn=lambda: aggregate_db_size(storage.db_path,
+                                                     primary_bytes=self._primary_bytes()),
                 local_tier_hint=tier,
                 cache=TierCache(
                     Path(storage.db_path).parent / "tier_cache.json"
@@ -1097,6 +1211,13 @@ class MemoryClient:
                 entitlement_tier_fn=lambda: self._entitlement_gate.tier,
                 entitlement_token_fn=lambda: self._entitlement_gate.token,
                 on_auth_denied=self._entitlement_gate.notify_server_rejected,
+                # Grace window (cap cutover 13.2): the entitlement gate's
+                # rollback-proof server clock floors the clock the window and
+                # the tier cache's age are judged by.
+                entitlement_now_fn=lambda: getattr(self._entitlement_gate, "server_now", None),
+                # The signed token's cap bounds a Free cap read from the
+                # unsigned tier cache (fix round 2026-12-14).
+                entitlement_cap_fn=lambda: getattr(self._entitlement_gate, "cap_bytes", None),
             )
         self._cap_gate = cap_gate
 
@@ -1122,6 +1243,14 @@ class MemoryClient:
             from ._heartbeat import _NullHeartbeat
             self._heartbeat = _NullHeartbeat()
 
+    def _primary_bytes(self) -> int | None:
+        """This store's content size on the already-open connection (R10)."""
+        try:
+            with self._storage.connection() as conn:
+                return Storage.logical_size_bytes(conn)
+        except Exception:
+            return None          # aggregate falls back to db_size_bytes(path)
+
     # ------------------------------------------------------------------
     # Constructors
     # ------------------------------------------------------------------
@@ -1139,11 +1268,16 @@ class MemoryClient:
         credentials_path: str | Path | None = None,
         entitlement_gate: Any = None,
         telemetry: bool | None = None,
+        mask_reads: bool = True,
     ) -> "MemoryClient":
         """Open a local SQLite-backed MemoryClient.
 
         The directory at ``path``'s parent is created with mode 0700 if
-        missing. The schema is applied on first open and is idempotent.
+        missing. An existing directory is set to 0700 only when it is the
+        plugin home (``~/.sibyl-memory`` or ``<HERMES_HOME>/sibyl``, or a
+        directory inside one); a directory of your own is left as it is. The
+        database file and its sidecars are always 0600. The schema is applied
+        on first open and is idempotent.
 
         ``tier`` is a hint (default "free"). Since 0.9.0 the tier inside a
         verified entitlement wins for paid-only features (self-learning +
@@ -1151,8 +1285,8 @@ class MemoryClient:
 
         Pass ``account_id`` and ``session_token`` from credentials.json so
         the SDK can verify the user's tier against the server when they
-        approach the 5 MB free-tier cap. Without these, the SDK enforces
-        a strict local 5 MB cap (no server check possible).
+        approach the free-tier cap. Without these, the SDK enforces
+        a strict local free cap (no server check possible).
 
         0.9.0: every memory operation requires an activated account with a
         valid, server-signed entitlement (``EntitlementError`` otherwise).
@@ -1162,6 +1296,10 @@ class MemoryClient:
 
         ``telemetry`` (0.10.0): False sends no usage count from this client;
         None (default) or True follow ``SIBYL_MEMORY_TELEMETRY`` (on unless "0").
+
+        ``mask_reads`` (0.11.0, default True): credential-looking values come
+        back masked from every read (the stored bytes are unchanged). Pass
+        False only when your application needs exact round-trips.
         """
         storage = Storage(path)
         return cls(
@@ -1175,6 +1313,7 @@ class MemoryClient:
             credentials_path=credentials_path,
             entitlement_gate=entitlement_gate,
             telemetry=telemetry,
+            mask_reads=mask_reads,
         )
 
     # ------------------------------------------------------------------
@@ -1220,7 +1359,7 @@ class MemoryClient:
     def adoption(self) -> Any:
         """The automatic pre-sign-in adoption result for this client (None
         until the first gated operation, or when it did not apply)."""
-        return self._adoption
+        return _redact.mask(self._adoption) if getattr(self, "mask_reads", True) else self._adoption
 
     @_track_op("adopt")
     def adopt_pre_signin_memory(self, *, confirm_other_accounts: bool = False) -> Any:
@@ -1287,6 +1426,19 @@ class MemoryClient:
         ``MemoryClient`` gets no lifecycle file, timer or exit hook. Counters
         only, never content."""
         self._lifecycle_home = Path(home).expanduser() if home is not None else Path.home()
+
+    def cap_change_due(self, now: float | None = None) -> int | None:
+        """Stored bytes when the Free-cap grace-window notice applies to this
+        account (before the effective date, over the final cap, and in the
+        window on the server's word), else None. No network; never raises.
+        Delivered once a day by ``lifecycle.reminders.cap_change_line``."""
+        fn = getattr(getattr(self, "_cap_gate", None), "cap_change_due", None)
+        if fn is None:
+            return None
+        try:
+            return fn(now)
+        except Exception:
+            return None
 
     def get_tenant(self) -> str:
         return self._tenant_id
@@ -1415,6 +1567,7 @@ class MemoryClient:
     # ------------------------------------------------------------------
     # Entities (WARM tier): single source of truth per rule 43
     # ------------------------------------------------------------------
+    @_retry_after_heal
     @_track_op("set_entity")
     def set_entity(
         self,
@@ -1443,7 +1596,7 @@ class MemoryClient:
         name and read ``stale: true`` until re-linked (link() re-stamps) or
         unlinked.
 
-        Subject to the 5 MB free-tier cap when tier='free'. Raises
+        Subject to the free-tier cap when tier='free'. Raises
         CapExceededError if the write would push the local DB past the cap
         and the server-authoritative tier check confirms the account is
         still free.
@@ -1458,9 +1611,15 @@ class MemoryClient:
         src_node = ("entity", category, name)
         link_specs = _links.norm_link_specs(links)
         # Cap gate: rough byte estimate (FTS5 + indexes add overhead); edges count.
-        self._cap_gate.check(proposed_delta_bytes=len(body_json) + len(name) + len(category) + 200
-                             + _links.spec_bytes(link_specs, src_node))
+        # An update is charged its exact metered growth (spec 5.1: a write that
+        # makes the store smaller is always allowed, also over the cap).
+        old = self._existing_row_bytes(
+            "entities", "category = ? AND name = ?", (category, name))
+        delta = (len(body_json) + len(name) + len(category) + 200 if old is None else
+                 self._row_bytes(category, name, status, body_json) - old)
+        self._cap_check_growth(delta + _links.spec_bytes(link_specs, src_node))
         with self._storage.transaction() as conn:
+            before = self._storage.logical_size_bytes(conn)
             existing = conn.execute(
                 "SELECT id FROM entities WHERE tenant_id = ? AND category = ? AND name = ?",
                 (self._tenant_id, category, name),
@@ -1489,8 +1648,10 @@ class MemoryClient:
             written = (_links.write_specs(conn, self._tenant_id, src_node, link_specs)
                        if link_specs else None)
             # CAP-2: absolute-footprint recheck inside the same transaction.
-            self._verify_committed_size(conn)
-        ent = self.get_entity(category, name)
+            self._verify_committed_size(conn, before=before)
+        # The read gate on set_entity masks the result once; the inner read
+        # goes around get_entity's own gate so it is not masked twice.
+        ent = _ungated(self, "get_entity")(category, name)
         if inherited is not None:
             ent["inherited_links"] = inherited
         if written is not None:
@@ -1533,6 +1694,7 @@ class MemoryClient:
             rows = conn.execute(sql, params).fetchall()
         return [self._row_to_entity(r) for r in rows]
 
+    @_retry_after_heal
     @_track_op("delete_entity")
     def delete_entity(self, category: str, name: str) -> bool:
         """Hard-delete an entity. Every edge touching it (either direction) is
@@ -1550,6 +1712,7 @@ class MemoryClient:
     # ------------------------------------------------------------------
     # State documents (HOT tier)
     # ------------------------------------------------------------------
+    @_retry_after_heal
     @_track_op("set_state")
     def set_state(self, key: str, body: dict[str, Any] | list[Any]) -> None:
         """Insert or update a HOT-tier state document.
@@ -1560,8 +1723,12 @@ class MemoryClient:
         validate_identifier(key, field_name="key")
         _require_container(body)
         body_json = _check_json(body)
-        self._cap_gate.check(proposed_delta_bytes=len(body_json) + len(key) + 150)
+        old = self._existing_row_bytes("state_documents", "document_key = ?", (key,))
+        self._cap_check_growth(
+            len(body_json) + len(key) + 150 if old is None
+            else self._row_bytes(key, body_json) - old)
         with self._storage.transaction() as conn:
+            before = self._storage.logical_size_bytes(conn)
             conn.execute(
                 "INSERT INTO state_documents (tenant_id, document_key, body) VALUES (?, ?, ?) "
                 "ON CONFLICT(tenant_id, document_key) DO UPDATE SET body = excluded.body, "
@@ -1569,7 +1736,7 @@ class MemoryClient:
                 (self._tenant_id, key, body_json),
             )
             # CAP-2: absolute-footprint recheck inside the same transaction.
-            self._verify_committed_size(conn)
+            self._verify_committed_size(conn, before=before)
 
     @_track_op("get_state")
     def get_state(self, key: str) -> dict[str, Any] | None:
@@ -1585,6 +1752,7 @@ class MemoryClient:
     # ------------------------------------------------------------------
     # Journal (COLD tier): append-only event log
     # ------------------------------------------------------------------
+    @_retry_after_heal
     @_track_op("write_event")
     def write_event(
         self,
@@ -1595,6 +1763,10 @@ class MemoryClient:
         extra: Any = None,
         ts: str | None = None,
     ) -> str:
+        """Append a journal event. ``ts`` (optional) must be an ISO-8601
+        timestamp of at most 40 characters; it is not metered by the cap."""
+        if ts is not None and not (isinstance(ts, str) and len(ts) <= 40 and _ISO_TS.match(ts)):
+            raise ValidationError("ts must be an ISO-8601 timestamp")
         # Estimate byte cost from each non-None payload
         delta = 200  # row + index overhead
         for payload in (evaluated, acted, forward, extra):
@@ -1659,6 +1831,7 @@ class MemoryClient:
     # ------------------------------------------------------------------
     # Reference (REFERENCE tier): static lookup documents
     # ------------------------------------------------------------------
+    @_retry_after_heal
     @_track_op("set_reference")
     def set_reference(
         self,
@@ -1702,10 +1875,12 @@ class MemoryClient:
         meta_json = _check_json(metadata, "metadata") if metadata is not None else None
         src_node = ("reference", "", key)
         link_specs = _links.norm_link_specs(links)
-        delta = (len(body) + len(key) + (len(meta_json) if meta_json else 0) + 200
-                 + _links.spec_bytes(link_specs, src_node))
-        self._cap_gate.check(proposed_delta_bytes=delta)
+        old = self._existing_row_bytes("reference_documents", "doc_key = ?", (key,))
+        delta = ((len(body) + len(key) + (len(meta_json) if meta_json else 0) + 200) if old is None
+                 else self._row_bytes(key, body, meta_json) - old)
+        self._cap_check_growth(delta + _links.spec_bytes(link_specs, src_node))
         with self._storage.transaction() as conn:
+            before = self._storage.logical_size_bytes(conn)
             conn.execute(
                 "INSERT INTO reference_documents (tenant_id, doc_key, body, metadata) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(tenant_id, doc_key) DO UPDATE SET body = excluded.body, "
@@ -1714,7 +1889,7 @@ class MemoryClient:
             )
             written = self._write_node_links(conn, src_node, link_specs) if link_specs else None
             # CAP-2: absolute-footprint recheck inside the same transaction.
-            self._verify_committed_size(conn)
+            self._verify_committed_size(conn, before=before)
         # Additive (was None): the key and, when links= was given, what the
         # edges did ({created, updated, unchanged}); None without links=.
         return {"key": key,
@@ -1763,8 +1938,12 @@ class MemoryClient:
             ).fetchone()
         if row is None:
             return None
-        return _page_text(key, row["body"] or "", offset, max_chars,
-                          loads(row["metadata"]), row["updated_at"])
+        # R1: mask the WHOLE document before paging, so a page edge can never
+        # split a credential; offsets count masked characters.
+        body, meta = row["body"] or "", loads(row["metadata"])
+        if self.mask_reads:
+            body, meta = _redact.mask(body), _redact.mask(meta)
+        return _page_text(key, body, offset, max_chars, meta, row["updated_at"])
 
     @_track_op("list_references")
     def list_references(
@@ -1819,6 +1998,7 @@ class MemoryClient:
         next_cursor = _encode_ref_cursor(rows[-1]["doc_key"]) if more and rows else None
         return {"items": items, "next_cursor": next_cursor}
 
+    @_retry_after_heal
     @_track_op("delete_reference")
     def delete_reference(self, key: str) -> bool:
         """Hard-delete a REFERENCE-tier document (like ``delete_entity``; there
@@ -1834,6 +2014,7 @@ class MemoryClient:
         ``delete_reference_details`` for the counts."""
         return self._delete_reference(key)["deleted"]
 
+    @_retry_after_heal
     @_track_op("delete_reference")
     def delete_reference_details(self, key: str) -> dict[str, Any]:
         """``delete_reference`` with the counts: ``{"deleted": bool,
@@ -1886,6 +2067,7 @@ class MemoryClient:
         staged node in the caller's open transaction (strict endpoints)."""
         return _links.write_specs(conn, self._tenant_id, src, specs)
 
+    @_retry_after_heal
     @_track_op("link")
     def link(self, src: dict[str, Any], dst: dict[str, Any], relation: str, *,
              metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1913,6 +2095,7 @@ class MemoryClient:
             self._verify_committed_size(conn)
         return res
 
+    @_retry_after_heal
     @_track_op("unlink")
     def unlink(self, src: dict[str, Any], dst: dict[str, Any], relation: str | None = None) -> int:
         """Remove the edge(s) from ``src`` to ``dst``: one relation, or every
@@ -2000,41 +2183,39 @@ class MemoryClient:
     # ------------------------------------------------------------------
     # Archive
     # ------------------------------------------------------------------
+    @_retry_after_heal
     @_track_op("archive_entity")
     def archive_entity(self, category: str, name: str, reason: str | None = None) -> dict[str, Any]:
         """Move an entity to the archive table and delete from the active set.
 
-        T1-3 fix: previously this bypassed the cap-gate. A free user at
-        1.9 MB could archive their largest entities (body copied into
-        archived_entities, doubling footprint temporarily before the
-        DELETE lands) to keep writing past the 5 MB cap. Now gated on
-        the size of the body being copied + 200 bytes overhead. Reads
-        the body first so we know the actual delta. NotFoundError still
-        raised before any cap-gate work.
+        Forgetting works at the free cap whenever it does not grow stored
+        content. R9 (0.11.0): archived bodies and reasons ARE metered, so
+        archiving does not free room; deleting does, and ``sibyl memory purge``
+        (terminal only) permanently deletes archived rows. The move itself
+        changes metered content by ``len(reason) - len(status)`` bytes: when
+        that is positive it goes through the cap check like any update that
+        grows the store (fix round 2026-12-14: an MCP agent could otherwise
+        grow content past the cap by archiving with long reasons).
+        ``reason`` is cut to its first ``ARCHIVE_REASON_MAX`` (200) characters.
+        NotFoundError is raised before any write.
         """
-        # CORE-9 (2026-06-25 pre-launch audit): read the row, size the insert,
-        # run the cap-check, and perform the archive write all inside ONE
-        # BEGIN IMMEDIATE transaction. The previous two-phase shape (read +
-        # cap-check in a plain connection, then a separate transaction for the
-        # write) had a TOCTOU window: a concurrent writer could grow the DB
-        # between the cap-check and the archive insert, so a free user near the
-        # cap could still push past it. BEGIN IMMEDIATE takes the write lock up
-        # front, closing the window. NotFoundError still propagates before any
-        # write so a missing entity has no side effect.
+        if reason is not None:
+            reason = str(reason)[:ARCHIVE_REASON_MAX]
+        grow = (len(reason.encode("utf-8")) if reason else 0)
+        if grow:
+            status = self._existing_status(category, name)
+            self._cap_check_growth(grow - len((status or "").encode("utf-8")))
+        # CORE-9: read the row and perform the archive write inside ONE
+        # BEGIN IMMEDIATE transaction, so no concurrent writer can change the
+        # row between the read and the move.
         with self._storage.transaction() as conn:
+            before = self._storage.logical_size_bytes(conn)
             row = conn.execute(
                 "SELECT id, body FROM entities WHERE tenant_id = ? AND category = ? AND name = ?",
                 (self._tenant_id, category, name),
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"entity {category}/{name} not found")
-            body_bytes = len(row["body"] or "") if row["body"] else 0
-            # The archive insert copies the body. Delta = body + name + category
-            # + reason + ~200B SQLite/row overhead. Conservative estimate.
-            delta = body_bytes + len(name) + len(category) + len(reason or "") + 200
-            # Cap-check holds the write lock (BEGIN IMMEDIATE), so the size it
-            # reads cannot be perturbed by another writer before our INSERT.
-            self._cap_gate.check(proposed_delta_bytes=delta)
             arch_id = new_id()
             conn.execute(
                 "INSERT INTO archived_entities (id, tenant_id, original_entity_id, category, name, body, archive_reason) "
@@ -2042,7 +2223,60 @@ class MemoryClient:
                 (arch_id, self._tenant_id, row["id"], category, name, row["body"], reason),
             )
             conn.execute("DELETE FROM entities WHERE id = ?", (row["id"],))
+            # CAP-2: exact, local recheck. A move that did not grow content
+            # (no reason, or one no longer than the status) always passes.
+            self._verify_committed_size(conn, before=before)
         return {"archived_id": arch_id, "original_id": row["id"]}
+
+    @_retry_after_heal
+    @_track_op("purge_archived")
+    def purge_archived(self, category: str | None = None, name: str | None = None) -> dict[str, int]:
+        """Permanently delete archived entities of this tenant (all, or one
+        category and name). Returns {"rows": n, "bytes_freed": n}. No cap check:
+        it only ever frees room.
+
+        Cap cutover O1 (2026-12-13): the ONLY way archived rows leave the store.
+        Terminal surface: ``sibyl memory purge`` (never MCP, never Hermes),
+        which compacts afterward so the text also leaves the file, its indexes
+        and the WAL. One transaction: the delete, the link cleanup and the
+        counter read. ``bytes_freed`` is the usage counter before minus after
+        (the ``archived_entities_ad_usage`` trigger lowers it, and so do the
+        removed links' triggers), so the cap has the room at commit.
+
+        Links (spec 14.2): archive keeps an entity's edges by business key.
+        For a purged (category, name) with NO active entity, every edge
+        touching that key is removed (``_cascade_node_links``, as a hard
+        delete does). When an active entity of that key exists, its links are
+        left alone, every one of them, so the confirm screen's "Active
+        memories are not touched" holds. An edge stamped with a forgotten
+        row's id keeps reading as ``stale`` against the active one, as it did
+        before the purge.
+        """
+        if (category is None) != (name is None):
+            raise ValidationError("purge_archived takes both category and name, or neither")
+        from .usage import read_usage
+        where = "tenant_id = ?"
+        params: list[Any] = [self._tenant_id]
+        if category is not None:
+            where += " AND category = ? AND name = ?"
+            params += [category, name]
+        with self._storage.transaction() as conn:
+            before = read_usage(conn)
+            rows = conn.execute(
+                f"SELECT original_entity_id, category, name FROM archived_entities WHERE {where}",
+                params).fetchall()   # r[1], r[2]: the purged keys
+            if not rows:
+                return {"rows": 0, "bytes_freed": 0}
+            conn.execute(f"DELETE FROM archived_entities WHERE {where}", params)
+            for cat, nm in dict.fromkeys((r[1], r[2]) for r in rows):
+                active = conn.execute(
+                    "SELECT 1 FROM entities WHERE tenant_id = ? AND category = ? AND name = ?",
+                    (self._tenant_id, cat, nm)).fetchone() is not None
+                if not active:
+                    self._cascade_node_links(conn, "entity", cat, nm)
+            after = read_usage(conn)
+        freed = (before - after) if before is not None and after is not None else 0
+        return {"rows": len(rows), "bytes_freed": max(0, int(freed))}
 
     # ------------------------------------------------------------------
     # Self-learning + lint (v0.2.0): paid-tier only
@@ -2122,7 +2356,17 @@ class MemoryClient:
         # CAP-1: WAL-inclusive sizing so the "% of cap" prompt matches what the
         # cap gate actually enforces (the main file alone under-reports during
         # write bursts).
+        # W5 (2026-12-07): ``db_size_bytes`` keeps its key and now carries the
+        # stored content bytes the cap charges; ``file_size_bytes`` is the
+        # database file plus its WAL on disk, for displays that show both.
         db_size = db_size_bytes(self._storage.db_path)
+        file_size = 0
+        for p in (self._storage.db_path,
+                  self._storage.db_path.with_name(self._storage.db_path.name + "-wal")):
+            try:
+                file_size += p.stat().st_size
+            except OSError:
+                pass
         # Shown-tier fix: the tier of the current pass, not the sign-in-time hint.
         tier = self.tier_for_display()
         cap = _tiers.soft_cap(tier)
@@ -2131,6 +2375,7 @@ class MemoryClient:
             return {
                 "tier": tier,
                 "db_size_bytes": db_size,
+                "file_size_bytes": file_size,
                 "soft_cap_bytes": None,
                 "pct_used": None,
                 "uncapped": True,
@@ -2138,6 +2383,7 @@ class MemoryClient:
         return {
             "tier": tier,
             "db_size_bytes": db_size,
+            "file_size_bytes": file_size,
             "soft_cap_bytes": cap,
             "pct_used": db_size / cap if cap else None,
             "uncapped": False,
@@ -2183,6 +2429,8 @@ class MemoryClient:
         """
         limit = _clamp_limit(limit)  # CORE-5: negative=unbounded; huge=full-scan. Clamp.
         match_q = _sanitize_fts5_query(query, prefix=prefix)
+        if self._refuses(query):  # R2: a whole key is never answered
+            return stamp([], refused_secret_verdict())
         if not match_q:
             # An empty / invalid query is a zero like any other, and it names a
             # cause like any other. `tokens_total=0` is what lets explain() say
@@ -2231,7 +2479,7 @@ class MemoryClient:
                 keyed.append((_proximity_bucket(query_tokens, text), idx, e))
             keyed.sort(key=lambda t: (t[0], t[1]))
             ents = [t[2] for t in keyed]
-        return stamp(ents, ok_verdict())
+        return stamp(self._gate_hits(query, ents)[0], ok_verdict())
 
     @_track_op("search")
     def search(self, query: str, *, limit: int = 20, prefix: bool = False,
@@ -2258,12 +2506,208 @@ class MemoryClient:
         Which rows come back is unchanged. See ``_search_rows`` below for the
         search behaviour and its history.
         """
+        if self._refuses(query):
+            return stamp([], refused_secret_verdict())
+        # _search_rows runs the R1/R2 exit gate (_gate_hits) on every stage it
+        # returns from, so these rows are already masked and filtered, once.
         rows = self._search_rows(query, limit=limit, prefix=prefix, tiers=tiers)
         return stamp(rows, ok_verdict())
 
+    # ------------------------------------------------------------------
+    # R1/R2: the search exits (snippets, visibility filter, whole-key refusal)
+    # ------------------------------------------------------------------
+    def _refuses(self, query: Any) -> bool:
+        """R2: a query that itself holds a credential is never answered."""
+        return getattr(self, "mask_reads", True) and _redact.looks_secret(query)
+
+    def _gate_hits(self, query: str, rows: list) -> tuple[list, list[str]]:
+        """Mask each hit. A hit that holds a credential loses its snippet
+        (both snippet kinds are cut from raw text and can start mid-key) and is
+        kept only when every query token is visible in its masked rendering, so
+        a fragment of a masked key can never be confirmed by a hit (R2).
+        Returns the rows and the query tokens that caused a drop.
+
+        The same predicate (``_mask_visible``) runs at RECALL time
+        (``_visible_rows``), before any row is counted, scored or used to pick a
+        fallback, so by the time rows reach this exit a hidden row has already
+        been removed everywhere it could have left a trace. This exit stays as
+        the backstop and as THE masker of the returned rows."""
+        if not getattr(self, "mask_reads", True):
+            return rows, []
+        toks = _vis_tokens(query)
+        out: list = []
+        dropped: list[str] = []
+        for hit in rows:
+            m, miss = _mask_visible(hit, toks)
+            if miss is not None:
+                dropped.append(miss)
+                continue
+            out.append(m)
+        return out, dropped
+
+    # ------------------------------------------------------------------
+    # R2 at recall time (P0, 2026-12-14): a hidden row is removed BEFORE it is
+    # counted (df), scored (coverage, gate counters), used to decide a fallback
+    # (relaxed ladder, shadow append) or allowed to take a LIMIT slot. Search
+    # then behaves exactly as if the row did not match, so no field of a result
+    # or a verdict can tell "matched only inside a masked credential" from "did
+    # not match". A row is hidden when it holds a credential and some query
+    # token is not visible in its masked rendering (the exit gate's rule).
+    # ------------------------------------------------------------------
+    def _masking(self) -> bool:
+        return getattr(self, "mask_reads", True)
+
+    def _visible_rows(self, query: str, rows: list) -> list:
+        """``rows`` minus the hidden ones, order kept, rows unchanged.
+
+        Ids-only rows (``_rid``, no body) are read from storage only when their
+        stored text could hold a credential (``redact.may_hold_secret``, one SQL
+        filter); hydrated rows are prefiltered the same way in Python."""
+        if not rows or not self._masking():
+            return rows
+        hidden = self._hidden_idents(query, rows)
+        if not hidden:
+            return rows
+        return [h for h in rows if _ident(h) not in hidden]
+
+    def _hidden_idents(self, query: str, rows: list) -> set:
+        toks = _vis_tokens(query)
+        hidden: set = set()
+        ids: dict[str, list] = {}
+        for h in rows:
+            if "_rid" in h and "body" not in h:
+                ids.setdefault(h.get("tier"), []).append(h["_rid"])
+            elif isinstance(h, dict) and _hit_may_hold(h):
+                if _mask_visible(h, toks)[1] is not None:
+                    hidden.add(_ident(h))
+        if ids:
+            with self._storage.connection() as conn:
+                for tier, rids in ids.items():
+                    flagged = self._flagged_ids(conn, tier, rids)
+                    if not flagged:
+                        continue
+                    for shaped in self._flagged_rows(conn, tier, flagged):
+                        if _mask_visible(shaped, toks)[1] is not None:
+                            hidden.add(_ident(shaped))
+        return hidden
+
+    def _flagged_ids(self, conn: sqlite3.Connection, tier: str, rids: list) -> list:
+        """The ``rids`` whose stored text could hold a credential.
+
+        The answer per row is cached on the client against the row's version
+        (timestamp, key, category and the byte length of every stored column),
+        read in one cheap query that never decodes a body; only a new or
+        changed row pays the text scan (``sibyl_may_hold``)."""
+        table, cols, key_sql, cat_sql = _FLAG_SQL[tier]
+        id_col = "id" if tier == "journal" else "rowid"
+        cache = self.__dict__.setdefault("_flag_cache", {})
+        if len(cache) > _FLAG_CACHE_MAX:
+            cache.clear()
+        lens = ", ".join(f"length(CAST({c} AS BLOB))" for c in cols)
+        flagged: list = []
+        need: dict = {}
+        for i in range(0, len(rids), 500):
+            chunk = rids[i:i + 500]
+            for r in conn.execute(
+                    f"SELECT {id_col}, {_FLAG_TS[tier]}, {key_sql}, {cat_sql}, {lens} "
+                    # CORE-3: tenant clause on every load.
+                    f"FROM {table} WHERE +tenant_id = ? AND {id_col} IN "
+                    f"({','.join('?' * len(chunk))})", (self._tenant_id, *chunk)):
+                sig = tuple(r[1:])
+                got = cache.get((tier, r[0]))
+                if got is not None and got[0] == sig:
+                    if got[1]:
+                        flagged.append(r[0])
+                else:
+                    need[r[0]] = sig
+        if need:
+            _register_may_hold(conn)
+            ids = list(need)
+            hit: set = set()
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                hit.update(r[0] for r in conn.execute(
+                    f"SELECT {id_col} FROM {table} WHERE +tenant_id = ? AND {id_col} IN "
+                    f"({','.join('?' * len(chunk))}) AND ({_flag_sql(cols)})",
+                    (self._tenant_id, *chunk)))
+            for rid, sig in need.items():
+                cache[(tier, rid)] = (sig, rid in hit)
+            flagged += [rid for rid in ids if rid in hit]
+        return flagged
+
+    def _flagged_rows(self, conn: sqlite3.Connection, tier: str, rids: list
+                      ) -> list[dict[str, Any]]:
+        """Hit-shaped rows (``tier, key, category, body, ts``) among ``rids``
+        whose stored text could hold a credential."""
+        table, cols, key_sql, cat_sql = _FLAG_SQL[tier]
+        _register_may_hold(conn)
+        id_col = "id" if tier == "journal" else "rowid"
+        out: list[dict[str, Any]] = []
+        for i in range(0, len(rids), 500):
+            chunk = rids[i:i + 500]
+            out += self._shape_flagged(tier, conn.execute(
+                f"SELECT {id_col} AS rid, {key_sql} AS key, {cat_sql} AS category, "
+                f"{', '.join(cols)}, {_FLAG_TS[tier]} AS ts FROM {table} "
+                # CORE-3: tenant clause on every load.
+                f"WHERE +tenant_id = ? AND {id_col} IN ({','.join('?' * len(chunk))}) "
+                f"AND ({_flag_sql(cols)})", (self._tenant_id, *chunk)).fetchall())
+        return out
+
+    @staticmethod
+    def _shape_flagged(tier: str, got) -> list[dict[str, Any]]:
+        out = []
+        for r in got:
+            if tier == "journal":
+                body: Any = {"evaluated": loads(r["evaluated"]), "acted": loads(r["acted"]),
+                             "forward": loads(r["forward"]), "extra": loads(r["extra"])}
+            elif tier == "reference":
+                body = r["body"]
+            else:
+                body = loads(r["body"])
+            out.append({"tier": tier, "key": r["key"], "category": r["category"],
+                        "body": body, "ts": r["ts"], "_rid": r["rid"]})
+        return out
+
+    def _visible_fill(self, fetch: Callable[[int], list], vis: str, limit: int,
+                      *, masked: bool = False) -> list:
+        """The first ``limit`` visible rows of ``fetch``: a hidden row never
+        takes a LIMIT slot, so the rows behind it move up exactly as they would
+        if it had not matched (fetch more until the slots fill or the source
+        runs dry). ``masked=True`` (hydrated rows) runs the exit gate itself, so
+        the rows come back masked and are masked once."""
+        if not self._masking() or limit <= 0:
+            return fetch(limit)
+        n = limit
+        for _ in range(8):
+            got = fetch(n)
+            keep = (self._gate_hits(vis, got)[0] if masked
+                    else self._visible_rows(vis, got))
+            hidden = len(got) - len(keep)
+            if not hidden or len(keep) >= limit or len(got) < n:
+                return keep[:limit]
+            n = limit + hidden
+        return keep[:limit]
+
+    def _recall_visible(self, token: str, query: str, *, limit: int,
+                        tiers: tuple[str, ...] | None = None
+                        ) -> tuple[list[dict[str, Any]], int]:
+        """``_recall_token`` with the recall-time R2 gate for ``query``."""
+        return self._recall_token(token, limit=limit, tiers=tiers, vis=query)
+
     def _search_rows(self, query: str, *, limit: int = 20, prefix: bool = False,
-                     tiers: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+                     tiers: tuple[str, ...] | None = None,
+                     vis: str | None = None,
+                     masked: bool = True) -> list[dict[str, Any]]:
         """Cross-tier search with a zero-hit paraphrase fallback.
+
+        R2 (P0, 2026-12-14): every stage sees only the rows visible for ``vis``
+        (default: ``query``). A row whose only match is inside a masked
+        credential is removed from the strict head BEFORE the ``if hits:``
+        test, so it can neither take a LIMIT slot nor suppress the relaxed
+        ladder or the shadow, exactly as if it had not matched. With ``masked``
+        (``search()``) the rows come back already masked by the exit gate;
+        without it (multi_record's recall) they come back raw, for the caller's
+        own single exit to mask.
 
         Runs the strict AND + proximity search first (``_search_strict``,
         unchanged behavior). ONLY when that returns nothing and the query is a
@@ -2298,7 +2742,10 @@ class MemoryClient:
         strip restores a clean base to build that on; it is a deliberate,
         measured recall regression in Polish, not a bug.
         """
-        hits = self._search_strict(query, limit=limit, prefix=prefix, tiers=tiers)
+        vis = query if vis is None else vis
+        hits = self._visible_fill(
+            lambda n: self._search_strict(query, limit=n, prefix=prefix, tiers=tiers),
+            vis, limit, masked=masked)
         if prefix:
             return hits
         if hits:
@@ -2333,7 +2780,7 @@ class MemoryClient:
             # what preserves the precision the strip bought.
             if not _unshortened_single_token(query):
                 hits = self._append_shadow(hits, query, limit=limit, tiers=tiers,
-                                           decisive_only=True)
+                                           decisive_only=True, vis=vis, masked=masked)
             return hits
         # v0.5.0 multi-language search (spec §4.3): the folded-trigram shadow,
         # reached ONLY when the strict pass produced nothing, so a non-empty
@@ -2387,8 +2834,10 @@ class MemoryClient:
         # answer is scoring work, not a query-time special case.
         relaxed_hits: list[dict[str, Any]] = []
         for relaxed, _last_resort in _relaxed_query_variants(query):
-            found = self._search_strict(relaxed, limit=limit, prefix=False,
-                                        tiers=tiers)
+            found = self._visible_fill(
+                lambda n, q=relaxed: self._search_strict(q, limit=n, prefix=False,
+                                                         tiers=tiers),
+                vis, limit, masked=masked)
             if found:
                 relaxed_hits = found
                 break
@@ -2402,26 +2851,48 @@ class MemoryClient:
             # figure was one guarded probe away. A head is a reason to rank the
             # shadow below it, not a reason to refuse to look.
             return self._append_shadow(relaxed_hits, query, limit=limit,
-                                       tiers=tiers, decisive_only=True)
+                                       tiers=tiers, decisive_only=True, vis=vis,
+                                       masked=masked)
         return self._shadow_fallback(query, limit=limit, tiers=tiers,
-                                     normalize=True)
+                                     normalize=True, vis=vis, masked=masked)
 
     def _append_shadow(self, hits: list[dict[str, Any]], query: str, *, limit: int,
                        tiers: tuple[str, ...] | None,
-                       decisive_only: bool = False) -> list[dict[str, Any]]:
+                       decisive_only: bool = False,
+                       vis: str | None = None,
+                       masked: bool = True) -> list[dict[str, Any]]:
         """Append normalized shadow rows after an existing head, de-duped, capped.
 
         Never reorders, never drops, never re-ranks the head — the head list is
         returned unchanged when the shadow adds nothing, and the shadow's own rank
-        scale stays positional-only (see shadow._shape_hit)."""
+        scale stays positional-only (see shadow._shape_hit).
+
+        R2 (P0): with ``vis``, a shadow row hidden for ``vis`` is skipped like a
+        row that did not match (it takes neither a slot nor the journal cap),
+        and the shadow is asked for more when hidden rows left slots empty.
+        Only rows that survive de-dup and the journal cap are gated, so with
+        ``masked`` each returned row is masked once."""
         if len(hits) >= limit:
             return hits
-        extra = self._shadow_fallback(query, limit=limit, tiers=tiers,
-                                      normalize=True, decisive_only=decisive_only)
-        if not extra:
-            return hits
+        gating = vis is not None and self._masking()
+        n = limit
+        for _ in range(8):
+            extra = self._shadow_fallback(query, limit=n, tiers=tiers,
+                                          normalize=True, decisive_only=decisive_only)
+            if not extra:
+                return hits
+            out, hidden = self._merge_shadow(hits, extra, limit=limit,
+                                             vis=vis if gating else None, masked=masked)
+            if not hidden or len(out) >= limit or len(extra) < n:
+                return out
+            n = limit + hidden
+        return out
+
+    def _merge_shadow(self, hits: list, extra: list, *, limit: int,
+                      vis: str | None, masked: bool) -> tuple[list, int]:
         seen = {(h.get("tier"), h.get("key"), h.get("category")) for h in hits}
         out = list(hits)
+        hidden = 0
         # The journal cap is a property of the RESULT, not of one pass. Both
         # _search_strict and the shadow apply max(1, limit//4) to their own rows;
         # without this the two caps stack and a contentless journal can retake
@@ -2433,20 +2904,33 @@ class MemoryClient:
             ident = (h.get("tier"), h.get("key"), h.get("category"))
             if ident in seen:
                 continue
-            if h.get("tier") == "journal":
-                if journal_used >= journal_cap:
+            if h.get("tier") == "journal" and journal_used >= journal_cap:
+                continue
+            if vis is not None:
+                got = (self._gate_hits(vis, [h])[0] if masked
+                       else self._visible_rows(vis, [h]))
+                if not got:
+                    hidden += 1
                     continue
+                h = got[0]
+                mident = (h.get("tier"), h.get("key"), h.get("category"))
+                if mident != ident and mident in seen:
+                    continue    # the head holds it under its masked key
+                seen.add(mident)
+            if h.get("tier") == "journal":
                 journal_used += 1
             seen.add(ident)
             out.append(h)
             if len(out) >= limit:
                 break
-        return out
+        return out, hidden
 
     def _shadow_fallback(self, query: str, *, limit: int = 20,
                          tiers: tuple[str, ...] | None = None,
                          normalize: bool = False,
-                         decisive_only: bool = False) -> list[dict[str, Any]]:
+                         decisive_only: bool = False,
+                         vis: str | None = None,
+                         masked: bool = True) -> list[dict[str, Any]]:
         """Delegate a zero-hit search to the folded-trigram shadow (shadow.py).
 
         A no-op ``[]`` when the shadow table is absent (a pre-migration or
@@ -2459,6 +2943,13 @@ class MemoryClient:
         limit = _clamp_limit(limit)
         if not limit:
             return []
+        if vis is not None:
+            # R2 (P0): hidden shadow rows never take a slot (see _visible_fill).
+            return self._visible_fill(
+                lambda n: self._shadow_fallback(query, limit=n, tiers=tiers,
+                                                normalize=normalize,
+                                                decisive_only=decisive_only),
+                vis, limit, masked=masked)
         try:
             from .shadow import shadow_search
             with self._storage.connection() as conn:
@@ -2796,7 +3287,8 @@ class MemoryClient:
 
     @_track_op("search")  # one tracked search per token, exactly as 0.9.0
     def _recall_token(self, token: str, *, limit: int,
-                      tiers: tuple[str, ...] | None = None
+                      tiers: tuple[str, ...] | None = None,
+                      vis: str | None = None
                       ) -> tuple[list[dict[str, Any]], int]:
         """Stage-1 recall for one multi_record token: ``(candidates, df)``.
 
@@ -2819,9 +3311,13 @@ class MemoryClient:
         ``tiers`` (2.C ``scope="graph"``) restricts every step, head, df COUNT
         and shadow alike, to those tiers; None is all four, as before."""
         if len(_match_tokens(token)) >= 2:
-            hits = self._search_rows(token, limit=limit, tiers=tiers)
+            hits = self._search_rows(token, limit=limit, tiers=tiers, vis=vis,
+                                     masked=False)
             return hits, len(hits)
         head, strict_df = self._candidate_ids(token, limit=limit, tiers=tiers)
+        if vis is not None and self._masking():
+            head, strict_df = self._visible_head(token, vis, head, strict_df,
+                                                 limit=limit, tiers=tiers)
         # The shadow keeps its 0.9.0 envelope at every depth: it is consulted
         # only below 200 strict rows and returns at most 200 in total. Scaling
         # it with K would decode bodies in stage 1 (shadow rows come back
@@ -2833,11 +3329,32 @@ class MemoryClient:
             if _unshortened_single_token(token) or len(head) >= shadow_limit:
                 return head, strict_df
             out = self._append_shadow(head, token, limit=shadow_limit, tiers=tiers,
-                                      decisive_only=True)
+                                      decisive_only=True, vis=vis, masked=False)
             return out, strict_df + (len(out) - len(head))
         fb = self._shadow_fallback(token, limit=shadow_limit, tiers=tiers,
-                                   normalize=True)
+                                   normalize=True, vis=vis, masked=False)
         return fb, len(fb)
+
+    def _visible_head(self, token: str, vis: str, head: list, strict_df: int, *,
+                      limit: int, tiers: tuple[str, ...] | None) -> tuple[list, int]:
+        """R2 (P0): the ids-only strict head and its df with the rows hidden
+        for ``vis`` removed, as if they had never matched: the head is refilled
+        past them and df drops by each one.
+
+        Rows past the head stay in df's raw COUNT (no per-query scan of the
+        whole match set). Telling a hidden row apart there takes a WHOLE-token
+        guess of the credential (the strict index has no substrings; the
+        substring shadow is capped and never counted past its cap) plus more
+        decoy rows than the recall depth (>= 200) written per guess."""
+        keep = self._visible_rows(vis, head)
+        hidden = len(head) - len(keep)
+        if not hidden:
+            return head, strict_df
+        if len(head) >= limit:
+            keep = self._visible_fill(
+                lambda n: self._candidate_ids(token, limit=n, tiers=tiers)[0],
+                vis, limit)
+        return keep, max(0, strict_df - hidden)
 
     @_gate_only("search")
     def _ranked_or_rows(self, tokens: list[str], *, limit: int,
@@ -3274,6 +3791,14 @@ class MemoryClient:
                         info["links_ms"] = round((time.perf_counter() - t0) * 1000, 3)
         if info is not None and notes:
             info["note"] = "; ".join(notes)
+        # Self-masked (``_SELF_MASKED``): the hits arrive masked from
+        # ``_gate_hits``; only the stored text added here (reference titles,
+        # edge summaries) is masked, once.
+        masking = getattr(self, "mask_reads", True)
+        if masking:
+            titles = {k: _redact.mask(v) for k, v in titles.items()}
+            if links:
+                links = {n: _redact.mask(v) for n, v in links.items()}
         for h in out:
             if "chars" not in h:
                 h["chars"] = _body_chars(h.get("body"))
@@ -3287,7 +3812,52 @@ class MemoryClient:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
-    def _verify_committed_size(self, conn: sqlite3.Connection) -> None:
+    def _cap_check_growth(self, delta: int) -> None:
+        """The pre-write cap check for an insert or an update. An update that
+        adds no stored bytes (``delta <= 0``) is not checked: spec 5.1, a write
+        that does not grow the store is always allowed, also over the cap."""
+        if delta > 0:
+            self._cap_gate.check(proposed_delta_bytes=delta)
+
+    def _existing_status(self, category: str, name: str) -> str | None:
+        """The stored ``status`` of this tenant's entity (a read before the
+        write transaction, for the pre-write growth estimate), else None."""
+        try:
+            with self._storage.connection() as conn:
+                row = conn.execute(
+                    "SELECT status FROM entities WHERE tenant_id = ? AND category = ? AND name = ?",
+                    (self._tenant_id, category, name)).fetchone()
+        except sqlite3.Error:
+            return None
+        return None if row is None or row[0] is None else str(row[0])
+
+    def _existing_row_bytes(self, table: str, where: str, params: tuple) -> int | None:
+        """The metered size (``usage.size_expr``) of this tenant's existing row
+        in ``table``, or None when there is none (an insert). A read on the
+        open connection, before the write transaction; the in-transaction
+        recheck is exact either way."""
+        from .usage import size_expr
+        try:
+            with self._storage.connection() as conn:
+                row = conn.execute(
+                    f"SELECT {size_expr(table)} FROM {table} WHERE tenant_id = ? AND {where}",
+                    (self._tenant_id, *params)).fetchone()
+        except sqlite3.Error:
+            return None
+        return None if row is None else int(row[0] or 0)
+
+    @staticmethod
+    def _row_bytes(*cols: Any) -> int:
+        """A row's metered size the way the usage triggers count it: the fixed
+        row overhead plus the UTF-8 bytes of each metered column."""
+        from .usage import ROW_OVERHEAD
+        n = ROW_OVERHEAD
+        for c in cols:
+            if c is not None:
+                n += len(c.encode("utf-8")) if isinstance(c, str) else len(str(c).encode("utf-8"))
+        return n
+
+    def _verify_committed_size(self, conn: sqlite3.Connection, *, before: int | None = None) -> None:
         """CAP-2: re-check the ABSOLUTE footprint inside the write transaction.
 
         Called after the INSERT/UPDATE rows are staged but before COMMIT, with
@@ -3336,6 +3906,11 @@ class MemoryClient:
                     "CAP-2 recheck got a 0-byte in-transaction size and no "
                     "usable db_size_fn fallback; proceeding with 0.",
                 )
+        # Spec 5.1 (cap cutover): a write that did not grow stored content (an
+        # update to a shorter or equal body) is always allowed, also over the
+        # cap. ``before`` is the counter read at the start of this transaction.
+        if before and total and total <= before:
+            return
         # check_total_local is LOCAL-ONLY (no network) — it must not block on a
         # urlopen while we hold the BEGIN IMMEDIATE write lock (2026-06-25 audit
         # blocker). The pre-write check() already did any server verification.
@@ -3373,3 +3948,65 @@ class MemoryClient:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+
+# ----------------------------------------------------------------------
+# R1 (0.11.0): THE read gate. Every public MemoryClient method returns through
+# redact.mask unless it is listed here because it returns no stored content.
+# Default deny: a public method added later is masked unless someone adds it to
+# _UNMASKED on purpose (test_every_public_method_is_gated pins this set).
+# ----------------------------------------------------------------------
+_UNMASKED = frozenset({"local", "get_tenant", "set_tenant", "schema_version", "get_tier",
+                       "set_tier", "tier_for_display", "require_entitlement",
+                       "enable_lifecycle_counting", "adoption_notice", "entitlement_notice",
+                       "free_tier_status", "learner"})
+_GATED_PRIVATE = frozenset({"_decorate_hits"})   # private, but called by the MCP server
+
+# Masking happens exactly once per output string (finish-up 2026-12-13). These
+# methods mask their own output at their single exit, so the generic gate does
+# not walk it a second time:
+#   search, search_entities  every hit leaves through ``_gate_hits``, which masks
+#                            the whole hit (``mask_counts``) and applies the R2
+#                            snippet and visibility rules; the refusal exit
+#                            returns no rows. The verdict carries no stored text
+#                            (the generic gate never walked it either).
+#   _decorate_hits           receives hits that already left ``_gate_hits`` (the
+#                            MCP raw path via ``search``, ``multi_record_search``
+#                            after its gate) and masks only the fields it adds
+#                            (``title``, ``links``).
+# A method listed here is still marked ``__read_gate__`` (it IS a gated exit);
+# test_read_gate pins this set next to _UNMASKED.
+_SELF_MASKED = frozenset({"search", "search_entities", "_decorate_hits"})
+
+
+def _gated(fn: Callable) -> Callable:
+    @functools.wraps(fn)
+    def wrapper(self, *a, **kw):
+        out = fn(self, *a, **kw)
+        return _redact.mask(out) if getattr(self, "mask_reads", True) else out
+    wrapper.__read_gate__ = True
+    return wrapper
+
+
+def _ungated(self: Any, name: str) -> Callable:
+    """``self.<name>`` without the read gate, for a gated method that calls
+    another one and returns its result (the caller's own gate masks it, once)."""
+    fn = getattr(type(self), name)
+    return getattr(fn, "__wrapped__", fn).__get__(self)
+
+
+def _install_read_gate(cls: type) -> None:
+    for name, fn in list(vars(cls).items()):
+        if isinstance(fn, (staticmethod, classmethod, property)) or not callable(fn):
+            continue
+        if name.startswith("_") and name not in _GATED_PRIVATE:
+            continue
+        if name in _UNMASKED:
+            continue
+        if name in _SELF_MASKED:
+            fn.__read_gate__ = True
+            continue
+        setattr(cls, name, _gated(fn))
+
+
+_install_read_gate(MemoryClient)

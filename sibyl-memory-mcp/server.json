@@ -9,12 +9,12 @@
     "subfolder": "sibyl-memory-mcp"
   },
   "websiteUrl": "https://sibyllabs.org/products/memory",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "sibyl-memory-mcp",
-      "version": "0.4.2",
+      "version": "0.5.0",
       "transport": {
         "type": "stdio"
       }

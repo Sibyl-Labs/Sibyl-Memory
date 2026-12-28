@@ -30,6 +30,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .tiers import FREE as _FREE, SOFT_CAPS as _SOFT_CAPS
+
+_FREE_CAP = _SOFT_CAPS[_FREE]
+
 from ._entitlement import (
     Decision,
     RefreshOutcome,
@@ -48,6 +52,7 @@ class NullEntitlementGate:
     tier = None
     cap_bytes = None
     token = None
+    server_now = None
 
     def evaluate(self, op: str | None = None, *, allow_blocking: bool = True) -> Decision:
         return Decision("fresh")
@@ -114,7 +119,7 @@ class TestSigner:
         p: dict[str, Any] = {
             "v": 1, "kid": self.kid, "sub": account_id,
             "ten": tenant_id or account_id, "dh": device_hash(session_token),
-            "tier": "free", "cap": 5242880, "src": "free",
+            "tier": "free", "cap": _FREE_CAP, "src": "free",
             "iat": iat, "nbf": iat - 300, "exp": iat + 604800,
             "og": 604800, "ra": 86400, "mem": "full",
             "acct": {"complete": True, "email_verified": True, "email_required": False,

@@ -424,13 +424,25 @@ def _move_links_except(conn: sqlite3.Connection, target: str, hold: list[str]) -
     return int(cur.rowcount or 0)
 
 
+def _trigger_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", (name,)
+    ).fetchone() is not None
+
+
 def _move_derived(conn: sqlite3.Connection, target: str) -> None:
-    """Re-key the derived copies no UPDATE trigger maintains (journal FTS and
-    the journal rows of the search shadow)."""
-    if _table_exists(conn, _JOURNAL_FTS):
+    """Re-key the derived copies no UPDATE trigger maintains.
+
+    Since schema v7 (0.11.0, 2026-12-07) journal_events has UPDATE triggers for
+    both its FTS index (``journal_events_au_fts``) and the search shadow
+    (``journal_events_au_shadow``, which re-keys ``search_shadow_map``), so the
+    base-table move above already re-keyed them and this is a no-op. The
+    explicit re-key stays for a store whose triggers are missing."""
+    if _table_exists(conn, _JOURNAL_FTS) and not _trigger_exists(conn, "journal_events_au_fts"):
         conn.execute(f"UPDATE {_JOURNAL_FTS} SET tenant_id = ? WHERE tenant_id = ?",
                      (target, DEFAULT_TENANT))
-    if _table_exists(conn, _SHADOW):
+    if (_table_exists(conn, _SHADOW) and not _table_exists(conn, "search_shadow_map")
+            and not _trigger_exists(conn, "journal_events_au_shadow")):
         conn.execute(f"UPDATE {_SHADOW} SET tenant_id = ? "
                      f"WHERE tier = 'journal' AND tenant_id = ?", (target, DEFAULT_TENANT))
 

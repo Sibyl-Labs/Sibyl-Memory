@@ -46,6 +46,7 @@ import logging
 import os
 import tempfile
 import time
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -57,7 +58,32 @@ logger = logging.getLogger(__name__)
 # callers that import from `sibyl_memory_client._capcheck` still resolve.
 # The MCP server (sibyl-memory-mcp >= 0.1.2) imports from the canonical
 # `.exceptions` path; this re-export keeps the historical path alive too.
-from .tiers import FREE, PAID_TIERS, SOFT_CAPS, is_paid  # noqa: F401  (PAID_TIERS re-exported)
+from . import tiers as _tiers
+from .tiers import FREE, PAID_TIERS, SOFT_CAPS, cap_label, free_cap_label, is_paid  # noqa: F401  (PAID_TIERS re-exported)
+
+_FREES_ROOM = ("Deleting frees room; forgotten (archived) memories still count until you run "
+               "sibyl memory purge.")
+
+
+def _mb(n: int, *, beside: str | None = None) -> str:
+    """Megabytes, one decimal; two when one decimal would print the same figure
+    as ``beside`` (a store just over the cap never prints the cap's own figure)."""
+    one = f"{n / (1024 * 1024):.1f} MB"
+    if beside is not None and one.replace(".0 MB", " MB") == beside:
+        return f"{n / (1024 * 1024):.2f} MB"
+    return one
+
+
+def over_cap_message(current: int, cap: int) -> str:
+    """The refusal for a Free account whose stored memory is over its cap
+    (cap cutover spec 5.1). Says how much is stored, the cap, that nothing was
+    deleted, and the two ways forward."""
+    label = cap_label(cap)
+    return (f"Your memory holds {_mb(current, beside=label)} and the Free plan stores up to "
+            f"{label}. Nothing was deleted, and you can still read and search everything. "
+            "To write again, delete memories you no longer need, or upgrade to Pro: sibyl upgrade. "
+            "To free space: delete memories you no longer need, and run `sibyl memory purge` "
+            "to permanently delete forgotten ones.")
 from .exceptions import (  # noqa: F401  (re-exported for backwards compat)
     CapExceededError,
     SibylMemoryError,
@@ -69,16 +95,27 @@ from .exceptions import (  # noqa: F401  (re-exported for backwards compat)
 # Constants
 # ----------------------------------------------------------------------
 
-# Raised 2026-08-06 (operator directive) from 2 MiB → 5 MiB to compensate for the
+# History: raised 2026-08-06 (operator directive) from 2 MiB to compensate for the
 # v0.5.0 folded-trigram search shadow's added on-disk footprint (spec §6).
-FREE_TIER_CAP_BYTES = SOFT_CAPS[FREE]  # 5 MB (5,242,880 bytes); the one free cap lives in tiers
+# Since 0.11.0 (W5, 2026-12-07) the cap measures stored content bytes (indexes
+# and free pages are not counted; see usage.py). R9 (2026-12-08): the cap is
+# 1,572,864 bytes of stored content, archived rows included; deleting frees room.
+FREE_TIER_CAP_BYTES = SOFT_CAPS[FREE]  # the one free cap lives in tiers (free_cap_label())
 GRACE_PERIOD_SECONDS = 7 * 24 * 60 * 60  # 7 days
+# A cached Free answer is honored without the server for up to this long: the
+# offline branch of _refresh_and_check and the in-transaction recheck use the
+# same rule (cap cutover spec 13.2, builder check 4).
+OFFLINE_CACHE_SECONDS = 2 * GRACE_PERIOD_SECONDS  # 14 days
+# A tier cache stamped further ahead of this client's clock than this is not a
+# record this client wrote: it is ignored (the next capped write asks again).
+CACHE_FUTURE_SKEW_SECONDS = 300
 # PAID_TIERS (re-exported for backwards compat) is the shared tiers set:
 # canonical pro + elite plus the legacy aliases older servers may still send.
 # Every membership test below goes through tiers.is_paid (case and whitespace
 # tolerant; an unknown label is not paid).
 
 DEFAULT_CHECK_WRITE_URL = "https://api.sibyllabs.org/api/plugin/check-write"
+CHECK_WRITE_PATH = "/api/plugin/check-write"
 DEFAULT_UPGRADE_URL = "https://docs.sibyllabs.org/memory/tiers"
 DEFAULT_CACHE_PATH = "~/.sibyl-memory/tier_cache.json"
 
@@ -135,6 +172,13 @@ class TierCacheEntry:
             on every cap-check so the server can detect tampering of the
             cache file. Authoritative cap decision still comes from the
             server-side tier lookup.
+        cap_basis: the server's ``cap_basis`` for this answer (cap cutover
+            2026-12-14): ``"content"`` when the server metered stored content
+            for a content-metering client, ``"file"`` for an old client's
+            answer, None in an entry written before the field existed. Only a
+            ``"content"`` entry can carry the grace-window cap; any other is
+            held to the final Free cap (the file is unsigned and shared with
+            older clients on the same machine).
     """
     account_id: str
     tier: str
@@ -144,6 +188,7 @@ class TierCacheEntry:
     grace_seconds: int = GRACE_PERIOD_SECONDS
     server_expires_at: float | None = None
     cache_token: str | None = None
+    cap_basis: str | None = None
 
     @property
     def expires_at(self) -> float:
@@ -170,16 +215,17 @@ class TierCache:
         # containerized home while leaving the cache file itself detectable as
         # a symlink.
         self.path = raw.parent.resolve() / raw.name
+        created = not self.path.parent.exists()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Hardening #4a: ``mkdir(mode=0o700)`` is a no-op when the directory
         # already exists, so a pre-existing 0o755 dir keeps its loose mode under
         # the process umask. Tighten explicitly (best-effort; guarded for
-        # platforms without POSIX chmod).
-        if hasattr(os, "chmod"):
-            try:
-                os.chmod(self.path.parent, 0o700)
-            except OSError:
-                pass
+        # platforms without POSIX chmod). W11 (2026-12-07): same rule as
+        # Storage: only a directory this call created or the plugin home is
+        # tightened; the cache file itself is always 0600.
+        from .storage import _is_plugin_home, _tighten_dir
+        if created or _is_plugin_home(self.path.parent):
+            _tighten_dir(self.path.parent)
 
     def load(self) -> TierCacheEntry | None:
         """Load the cache entry. v0.3.3 hardens against symlink swapping:
@@ -204,6 +250,8 @@ class TierCache:
                 grace_seconds=int(raw.get("grace_seconds", GRACE_PERIOD_SECONDS)),
                 server_expires_at=(float(server_exp) if server_exp is not None else None),
                 cache_token=raw.get("cache_token"),
+                cap_basis=(raw.get("cap_basis") if isinstance(raw.get("cap_basis"), str)
+                           else None),
             )
         except (OSError, KeyError, ValueError, json.JSONDecodeError):
             return None  # corrupted cache, treat as missing
@@ -243,6 +291,7 @@ class TierCache:
             "grace_seconds": entry.grace_seconds,
             "server_expires_at": entry.server_expires_at,
             "cache_token": entry.cache_token,
+            "cap_basis": entry.cap_basis,
         }
         data = json.dumps(payload, indent=2).encode("utf-8")
         # Unique temp name in the SAME directory: the atomic os.replace stays a
@@ -274,12 +323,43 @@ class TierCache:
 # Account-level size aggregation (v0.4.18)
 # ----------------------------------------------------------------------
 
-def aggregate_db_size(primary_db: str | Path) -> int:
-    """Total WAL-inclusive bytes across every memory.db an agent on this
-    machine resolves.
+_SIZE_CACHE: dict[str, tuple[tuple, int]] = {}
+_SIZE_LOCK = threading.Lock()
+
+
+def _store_signature(path: Path) -> tuple:
+    """(mtime_ns, size) of a store file and its -wal: two stat calls."""
+    sig = []
+    for p in (path, path.with_name(path.name + "-wal")):
+        try:
+            st = p.stat()
+            sig += [st.st_mtime_ns, st.st_size]
+        except OSError:
+            sig += [None, None]
+    return tuple(sig)
+
+
+def _cached_size(path: Path, resolved: str) -> int:
+    """``db_size_bytes(path)``, recomputed only when the file or its WAL changed
+    (R10: another store is sized without opening a connection per write)."""
+    from .storage import db_size_bytes
+    sig = _store_signature(path)
+    with _SIZE_LOCK:
+        hit = _SIZE_CACHE.get(resolved)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    n = db_size_bytes(path)
+    with _SIZE_LOCK:
+        _SIZE_CACHE[resolved] = (sig, n)
+    return n
+
+
+def aggregate_db_size(primary_db: str | Path, *, primary_bytes: int | None = None) -> int:
+    """Total stored content bytes (indexes and free pages are not counted)
+    across every memory.db an agent on this machine resolves.
 
     The FREE-tier cap is per ACCOUNT, not per DB file. Sizing only the store
-    being written to lets N stores yield N x 5 MB on one free account
+    being written to lets N stores yield N times the cap on one free account
     (Discord report 2026-06-11: 6.29 MB across 9 stores). This walks every
     store an agent on this machine can resolve and sums them:
 
@@ -293,18 +373,21 @@ def aggregate_db_size(primary_db: str | Path) -> int:
     Candidates are deduped by resolved path. Missing or unreadable
     candidates contribute 0; this function never raises.
 
+    R10 (0.11.0): ``primary_bytes`` is the primary store's content size read
+    on the writer's already-open connection; every other store is sized from a
+    cache keyed by its file and WAL signature, so a steady-state write opens no
+    connection at all.
+
     COMPOSITION WITH CAP-1 (0.4.15): each existing candidate is sized with
-    ``storage.db_size_bytes`` — the SQLite *logical* size (``page_count x
-    page_size``, falling back to main + -wal + -shm file bytes) — NOT a
-    plain ``st_size``. Committed data still living in a store's -wal
+    ``storage.db_size_bytes``: stored content bytes from the usage counter
+    (0.11.0, W5), or for a store not yet opened by 0.11.0 the same content
+    figure recounted read-only (F1, 2026-12-13; never its file size), falling
+    back to main + -wal + -shm file bytes only for a store that cannot be
+    read; NOT a plain ``st_size``. Committed data still living in a store's -wal
     journal therefore counts toward the account footprint. Summing raw
     ``st_size`` per file here would silently regress CAP-1 for every store
     in the walk.
     """
-    # Local import: keeps the storage<->_capcheck edge lazy so there is no
-    # circular-import risk at module load time.
-    from .storage import db_size_bytes
-
     candidates: list[Path] = [
         Path(primary_db).expanduser(),
         Path.home() / ".sibyl-memory" / "memory.db",
@@ -326,7 +409,7 @@ def aggregate_db_size(primary_db: str | Path) -> int:
 
     seen: set[str] = set()
     total = 0
-    for path in candidates:
+    for i, path in enumerate(candidates):
         try:
             resolved = str(path.resolve())
         except OSError:
@@ -334,10 +417,13 @@ def aggregate_db_size(primary_db: str | Path) -> int:
         if resolved in seen:
             continue
         seen.add(resolved)
+        if i == 0 and primary_bytes is not None:
+            total += int(primary_bytes)
+            continue
         try:
             if path.is_file():
                 # WAL-inclusive per-store size (CAP-1), never plain st_size.
-                total += db_size_bytes(path)
+                total += _cached_size(path, resolved)
         except OSError:
             continue
     return total
@@ -373,6 +459,16 @@ def _error_code(err: Any) -> str | None:
         return None
     code = body.get("code") if isinstance(body, dict) else None
     return code if isinstance(code, str) and len(code) <= 64 else None
+
+def resolve_check_write_url() -> str:
+    """The check-write URL on the same base the CLI and the sign-in use
+    (``SIBYL_API_BASE``, else production). The call carries the session
+    bearer, so a base the bearer may not go to (not https ``*.sibyllabs.org``
+    and not a loopback host) keeps the production default instead."""
+    from ._entitlement import _api_base, _bearer_allowed
+    url = _api_base() + CHECK_WRITE_PATH
+    return url if _bearer_allowed(url) else DEFAULT_CHECK_WRITE_URL
+
 
 def _default_check_write_fn(
     url: str,
@@ -460,7 +556,7 @@ def _default_check_write_fn(
                 continue
             # T2-3 fix: do NOT synthesize a fake "free tier" decision on HTTP
             # error. Previously a transient 502 would write `{tier:free,
-            # cap_bytes:5MB}` into the cache for a legitimately paid user,
+            # cap_bytes:<free cap>}` into the cache for a legitimately paid user,
             # locking them out for up to 7 days. Now we raise
             # TierVerificationError: the caller (_refresh_and_check) falls back
             # to a recent cache if one exists, or fails open for no-cache writes.
@@ -495,7 +591,8 @@ class CapGate:
         local_tier_hint: initial tier from credentials.json (advisory; the
             server's answer always wins when we have one)
         cache: TierCache instance (defaults to ~/.sibyl-memory/tier_cache.json)
-        check_url: full URL to the check-write endpoint
+        check_url: full URL to the check-write endpoint (default: resolved
+            from SIBYL_API_BASE by resolve_check_write_url())
         check_fn: pluggable transport (default: stdlib urllib)
     """
 
@@ -507,23 +604,36 @@ class CapGate:
         db_size_fn: Callable[[], int],
         local_tier_hint: str = FREE,
         cache: TierCache | None = None,
-        check_url: str = DEFAULT_CHECK_WRITE_URL,
+        check_url: str | None = None,
         check_fn: Callable[..., dict[str, Any]] | None = None,
-        cap_bytes: int = FREE_TIER_CAP_BYTES,
+        cap_bytes: int | None = None,
         credentials_claim: dict[str, Any] | None = None,
         credentials_signature: str | None = None,
         entitlement_tier_fn: Callable[[], str | None] | None = None,
         entitlement_token_fn: Callable[[], str | None] | None = None,
         on_auth_denied: Callable[[str | None], None] | None = None,
+        entitlement_now_fn: Callable[[], int | float | None] | None = None,
+        entitlement_cap_fn: Callable[[], int | None] | None = None,
     ) -> None:
         self.account_id = account_id
         self.session_token = session_token
         self._db_size_fn = db_size_fn
         self._local_hint = local_tier_hint
         self._cache = cache if cache is not None else TierCache()
-        self._check_url = check_url
+        # None: the SIBYL_API_BASE-resolved URL (production by default).
+        self._check_url = check_url or resolve_check_write_url()
         self._check_fn = check_fn or _default_check_write_fn
-        self._cap = cap_bytes
+        # ``self._cap`` has ONE job since the grace window (spec 13.2): the
+        # threshold under which check() answers locally, and the cap of every
+        # branch with no server answer. A cap the server grants is clamped by
+        # _enforced_cap() instead. A custom cap_bytes (tests, embedders) is
+        # honored as before: the window applies only to the default.
+        self._windowed = cap_bytes is None
+        self._cap = FREE_TIER_CAP_BYTES if cap_bytes is None else int(cap_bytes)
+        self._entitlement_now_fn = entitlement_now_fn
+        # The verified entitlement's signed ``cap`` (Gate.cap_bytes): a Free
+        # cap read from the unsigned tier cache never exceeds it.
+        self._entitlement_cap_fn = entitlement_cap_fn
         # HMAC signature + the claim it commits to. When both are present,
         # the server can verify and log mismatches as tamper-suspected
         # telemetry. Authoritative tier always comes from the DB regardless
@@ -578,11 +688,15 @@ class CapGate:
     # ------------------------------------------------------------------
     def check(self, proposed_delta_bytes: int = 0) -> None:
         """Verify that the proposed write is permitted. Raises
-        CapExceededError if not."""
+        CapExceededError if not. A write that adds no stored bytes (an update
+        to a shorter body: a negative delta) is always allowed, also over the
+        cap, with no server call (cap cutover spec 5.1)."""
+        if proposed_delta_bytes < 0:
+            return
         # Fast path 1: locally hinted as paid AND we have a fresh cache
         # that agrees → allow without network.
-        cached = self._cache.load()
-        if cached and cached.is_fresh and cached.account_id == self.account_id:
+        cached = self._cached()
+        if cached and self._fresh(cached) and cached.account_id == self.account_id:
             if cached.cap_bytes is None:
                 # Cached as paid (uncapped) within grace window: allow — but
                 # ONLY for a real account. A free/pre-activation user has
@@ -597,11 +711,19 @@ class CapGate:
                 # fall through to the credentials-hint + server path below.
             else:
                 # Cached as free with a cap. Enforce locally.
-                new_size = self._db_size_fn() + proposed_delta_bytes
-                if new_size <= cached.cap_bytes:
+                current = self._db_size_fn()
+                if current + proposed_delta_bytes <= self._free_cap(cached.cap_bytes,
+                                                                    cached.cap_basis):
+                    if self._crosses_final_cap(cached, current, proposed_delta_bytes):
+                        # Spec 13.2: the write that takes a content-basis
+                        # store past the final cap reports its size, so the
+                        # account app learns it now, not when the cache ages
+                        # out. Once per crossing: the next write starts above.
+                        return self._refresh_and_check(proposed_delta_bytes,
+                                                       absolute_total=current)
                     return
                 # Over the cached cap. Try to refresh (user may have upgraded).
-                return self._refresh_and_check(proposed_delta_bytes)
+                return self._refresh_and_check(proposed_delta_bytes, absolute_total=current)
 
         # No fresh cache. Use the credentials.json hint as a fast path
         # for the "obviously under cap" case to avoid a server call for
@@ -612,12 +734,150 @@ class CapGate:
             # Credentials say paid; verify with server then cache the result.
             # If user genuinely paid: server confirms, we cache, done. If
             # credentials are tampered: server says free, we cache, enforce.
-            return self._refresh_and_check(proposed_delta_bytes)
+            # R10: the size just read is passed on, never read twice.
+            return self._refresh_and_check(proposed_delta_bytes, absolute_total=current)
         if new_size <= self._cap:
             # Free + under cap. Trust the credentials hint, no server call.
             return
         # Free + at/past cap → must call server.
-        return self._refresh_and_check(proposed_delta_bytes)
+        return self._refresh_and_check(proposed_delta_bytes, absolute_total=current)
+
+    def _crosses_final_cap(self, cached: TierCacheEntry, current: int, delta: int) -> bool:
+        """True for the one free, content-basis write that takes stored content
+        from at or under the final cap (``SOFT_CAPS[FREE]``) to above it while
+        the cached cap (the grace window) still allows more."""
+        if not self._windowed or cached.cap_basis != "content" or delta <= 0:
+            return False
+        if not self.account_id or not self.session_token:
+            return False        # nothing to report it with (pre-activation)
+        final = SOFT_CAPS[FREE]
+        if not (current <= final < current + delta):
+            return False
+        cap = self._free_cap(cached.cap_bytes, cached.cap_basis)
+        return cap is not None and cap > final
+
+    def _now(self, base: float | None = None) -> float:
+        """The clock the grace window and the tier cache's age are judged by:
+        the local clock (or ``base``), floored by the entitlement gate's
+        rollback-proof server clock (``EntitlementGate.server_now``: the
+        persisted high-water mark of the local clock minus the bounded receipt
+        skew). Moving the local clock back moves neither."""
+        now = time.time() if base is None else float(base)
+        fn = self._entitlement_now_fn
+        if fn is not None:
+            try:
+                server = fn()
+            except Exception:
+                server = None
+            if isinstance(server, (int, float)) and not isinstance(server, bool) and server > now:
+                now = float(server)
+        return now
+
+    def _fresh(self, cached: TierCacheEntry) -> bool:
+        """The entry's freshness on this gate's clock (``_now``)."""
+        return self._now() < cached.expires_at
+
+    def _recent(self, cached: TierCacheEntry) -> bool:
+        """Within the 14-day offline allowance (``OFFLINE_CACHE_SECONDS``) and
+        before any server expiry: the age at which the offline branch of
+        ``_refresh_and_check`` and the in-transaction recheck still honor a
+        cached Free cap."""
+        now = self._now()
+        return (now - cached.checked_at < OFFLINE_CACHE_SECONDS
+                and (cached.server_expires_at is None or now < cached.server_expires_at))
+
+    def _cached(self) -> TierCacheEntry | None:
+        """The tier cache entry, or None when its ``checked_at`` lies further
+        in the future than ``CACHE_FUTURE_SKEW_SECONDS``: no answer this
+        client stored can be stamped there, and a far-future stamp would keep
+        a forged entry fresh for good."""
+        cached = self._cache.load()
+        if cached is not None and cached.checked_at > self._now() + CACHE_FUTURE_SKEW_SECONDS:
+            return None
+        return cached
+
+    def _entitlement_cap(self) -> int | None:
+        fn = self._entitlement_cap_fn
+        if fn is None:
+            return None
+        try:
+            cap = fn()
+        except Exception:
+            return None
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            return cap
+        return None
+
+    def _enforced_cap(self) -> int:
+        """The ceiling on a Free cap the server granted: the window cap before
+        ``tiers.FREE_CAP_EFFECTIVE_AT``, the final cap from then on. A custom
+        constructor cap is its own ceiling."""
+        if not self._windowed:
+            return self._cap
+        return _tiers.free_cap_at(self._now())
+
+    def _free_cap(self, v: int | None, basis: str | None = None) -> int | None:
+        """R9: a free cap from the server or the tier cache never exceeds this
+        client's ceiling. The ONLY place the window cap is used: it clamps a
+        cap the server granted, live or cached, and never raises a cap the
+        server did not grant. None (uncapped) is kept.
+
+        The ceiling is the window cap before the effective date
+        (``_enforced_cap``) only when the answer's ``cap_basis`` is
+        ``"content"``, the basis a content-metering client is answered on. Any
+        other answer (an old client's ``"file"`` answer written to the shared
+        cache, an entry from before the field, a hand-edited file) is held to
+        ``tiers.SOFT_CAPS[FREE]``. Either way the verified entitlement's signed
+        ``cap`` also bounds it when present, so an unsigned cache never
+        outgrows what the server signed for this account."""
+        if v is None:
+            return None
+        if not self._windowed:
+            ceiling = self._cap
+        elif basis == "content":
+            ceiling = self._enforced_cap()
+        else:
+            ceiling = SOFT_CAPS[FREE]
+        signed = self._entitlement_cap()
+        if signed is not None:
+            ceiling = min(ceiling, signed)
+        return min(int(v), ceiling)
+
+    def cap_change_due(self, now: float | None = None) -> int | None:
+        """Stored bytes when the grace-window notice applies, else None (spec
+        13.4): a Free account, before the effective date, holding more than the
+        final cap, AND the server's word that this account is in the window (an
+        account-matched cached Free cap above the final cap, on a content
+        answer, no older than the 14-day offline allowance; a new account never
+        has one). Never raises; no network."""
+        try:
+            if not self._windowed or self.account_id is None:
+                return None
+            if not _tiers.in_cap_window(self._now(now)):
+                return None
+            if is_paid(self._entitlement_tier()):
+                return None
+            cached = self._cached()
+            # The 14-day rule, not the 7-day one: offline with a cache 7 to 14
+            # days old, writes up to the window cap are still allowed
+            # (_refresh_and_check's offline branch), so the notice still shows.
+            if not (cached and self._recent(cached) and cached.account_id == self.account_id
+                    and cached.cap_bytes is not None
+                    and self._free_cap(cached.cap_bytes, cached.cap_basis) > self._cap):
+                return None
+            used = int(self._db_size_fn())
+            return used if used > self._cap else None
+        except Exception:
+            return None
+
+    def report_size(self) -> None:
+        """One zero-delta /check-write (``sibyl status``): tells the server this
+        account's size and refreshes the tier cache. Never raises."""
+        try:
+            if self.account_id and self.session_token:
+                self._refresh_and_check(0)
+        except Exception:
+            pass
 
     def decides_locally(self, proposed_delta_bytes: int = 0) -> bool:
         """True only when EVERY write of this client, whatever its size, is
@@ -636,8 +896,8 @@ class CapGate:
         the hook plans only and the file is trimmed at a later start.
         ``proposed_delta_bytes`` is accepted for the call signature."""
         try:
-            cached = self._cache.load()
-            return bool(cached and cached.is_fresh and cached.account_id == self.account_id
+            cached = self._cached()
+            return bool(cached and self._fresh(cached) and cached.account_id == self.account_id
                         and cached.cap_bytes is None and self.account_id is not None
                         and self._cache_uncapped_trusted())
         except Exception:
@@ -660,12 +920,12 @@ class CapGate:
         rather than current + estimate, expressed as a zero-delta refresh so all
         the size comparisons in _refresh_and_check operate on it directly.
         """
-        cached = self._cache.load()
-        if cached and cached.is_fresh and cached.account_id == self.account_id:
+        cached = self._cached()
+        if cached and self._fresh(cached) and cached.account_id == self.account_id:
             if cached.cap_bytes is None:
                 if self.account_id is not None and self._cache_uncapped_trusted():
                     return  # account-matched paid cache: uncapped
-            elif total_size_bytes <= cached.cap_bytes:
+            elif total_size_bytes <= self._free_cap(cached.cap_bytes, cached.cap_basis):
                 return
             else:
                 return self._refresh_and_check_total(total_size_bytes)
@@ -690,15 +950,18 @@ class CapGate:
         The bare credentials paid-hint is NOT trusted here (check() already
         server-verified it); a null-account uncapped cache is distrusted (SEC-13).
         """
-        cached = self._cache.load()
+        cached = self._cached()
         if (cached and cached.account_id == self.account_id
                 and self.account_id is not None):
             if cached.cap_bytes is None:
                 if self._cache_uncapped_trusted():
                     return None          # account-matched paid grant -> uncapped
                 return self._cap         # SEC-13 ext: the cache alone never unlocks
-            if cached.is_fresh:
-                return cached.cap_bytes  # fresh cached free cap
+            # Builder check 4 (cap cutover 2026-12-14): the same 14-day rule as
+            # the offline branch of _refresh_and_check, so a write that branch
+            # allowed is not refused here. Still bounded by a server expiry.
+            if self._recent(cached):
+                return self._free_cap(cached.cap_bytes, cached.cap_basis)  # recent cached free cap
         return self._cap                 # free default
 
     def check_total_local(self, total_size_bytes: int) -> None:
@@ -713,9 +976,7 @@ class CapGate:
         if cap is None or total_size_bytes <= cap:
             return
         raise CapExceededError(
-            f"This write would bring stored memory to "
-            f"{total_size_bytes / 1024:.1f} KB, over the "
-            f"{cap / 1024:.1f} KB free-tier cap.",
+            over_cap_message(total_size_bytes, cap),
             current_size=total_size_bytes,
             cap=cap,
             proposed_delta=0,
@@ -762,9 +1023,9 @@ class CapGate:
             if new_size <= self._cap:
                 return
             raise CapExceededError(
-                "You're at the 5 MB free-tier cap and your account isn't "
+                f"You're at the {free_cap_label()} free-tier cap and your account isn't "
                 "activated. Run `sibyl init` to activate, or stay under "
-                "the cap.",
+                f"the cap. {_FREES_ROOM}",
                 current_size=current,
                 cap=self._cap,
                 proposed_delta=proposed_delta_bytes,
@@ -817,13 +1078,14 @@ class CapGate:
             if new_size <= self._cap:
                 return
             if server_code == "client_too_old":
-                denial = f"You're past the 5 MB free-tier cap and this plugin is too old for the server: {CLIENT_TOO_OLD_MESSAGE}."
+                denial = (f"You're past the {free_cap_label()} free-tier cap and this plugin is "
+                          f"too old for the server: {CLIENT_TOO_OLD_MESSAGE}.")
             elif server_code == "entitlement_invalid":
-                denial = ("You're past the 5 MB free-tier cap and Sibyl Labs did not accept "
+                denial = (f"You're past the {free_cap_label()} free-tier cap and Sibyl Labs did not accept "
                           "this computer's sign-in file. Run sibyl init to sign in again.")
             else:
                 denial = ("Your account could not be authorized and you're past the "
-                          "5 MB free-tier cap. Re-run `sibyl init` to refresh "
+                          f"{free_cap_label()} free-tier cap. Re-run `sibyl init` to refresh "
                           "credentials, or stay under the cap.")
             err = CapExceededError(
                 denial,
@@ -849,23 +1111,23 @@ class CapGate:
             # actual subscription end-of-validity even if the user
             # blackholes /api/plugin/check-write. Subscription expiry is
             # authoritative, not a refresh-able grace window.
-            cached = self._cache.load()
+            cached = self._cached()
             had_paid_grant = False
             if cached and cached.account_id == self.account_id:
-                now = time.time()
+                now = self._now()
                 if cached.server_expires_at is not None and now >= cached.server_expires_at:
                     raise  # subscription already expired per server's own record
                 # CAP-4: a paid grant in the cache (cap_bytes is None) is the
                 # evidence that gates the bounded fail-open concession below.
                 had_paid_grant = cached.cap_bytes is None
                 age = now - cached.checked_at
-                if age < 2 * GRACE_PERIOD_SECONDS:
+                if age < OFFLINE_CACHE_SECONDS:
                     # Honor the cached result a bit longer for honest
                     # offline users.
                     if cached.cap_bytes is None:
                         return
                     new_size = current + proposed_delta_bytes
-                    if new_size <= cached.cap_bytes:
+                    if new_size <= self._free_cap(cached.cap_bytes, cached.cap_basis):
                         return
 
             # CAP-4 + CORE-1: fail-open is for HONEST PAID users riding out an
@@ -883,9 +1145,9 @@ class CapGate:
                 if new_size <= self._cap:
                     return
                 raise CapExceededError(
-                    "You're past the 5 MB free-tier cap and Sibyl Labs can't be "
+                    f"You're past the {free_cap_label()} free-tier cap and Sibyl Labs can't be "
                     "reached to verify a paid tier. Reconnect to continue, or "
-                    "upgrade.",
+                    f"upgrade. {_FREES_ROOM}",
                     current_size=current,
                     cap=self._cap,
                     proposed_delta=proposed_delta_bytes,
@@ -923,6 +1185,10 @@ class CapGate:
         cap_bytes = resp.get("cap_bytes") if "cap_bytes" in resp else (
             None if is_paid(tier) else self._cap
         )
+        cap_basis = resp.get("cap_basis") if isinstance(resp.get("cap_basis"), str) else None
+        if not is_paid(tier):
+            # R9: the client constant binds a signed-in free account too.
+            cap_bytes = self._cap if cap_bytes is None else self._free_cap(cap_bytes, cap_basis)
         # T1-4 anchor: capture server-supplied subscription expiry so the
         # cache cannot be honored past actual end-of-validity, even if the
         # user blackholes the network. Server returns ISO string; parse if
@@ -954,7 +1220,7 @@ class CapGate:
         entry = TierCacheEntry(
             account_id=self.account_id,
             tier=tier,
-            checked_at=time.time(),
+            checked_at=self._now(),
             cap_bytes=cap_bytes,
             last_known_size=current,
             server_expires_at=server_expires_at,
@@ -962,6 +1228,7 @@ class CapGate:
             # link between cache and credentials.json identity). Server can
             # cross-check on next /check-write call.
             cache_token=self._credentials_signature,
+            cap_basis=cap_basis,
         )
         # Real #5: a cache-persist failure (disk full, permissions, a lost
         # rename race) must degrade to "skip caching", never fail the caller's
@@ -976,13 +1243,14 @@ class CapGate:
                 "cached tier result.", type(e).__name__,
             )
 
-        if ok:
-            return  # server permitted the write
-        # Server rejected: typically free tier over cap.
+        if ok and (is_paid(tier) or current + proposed_delta_bytes <= cap_bytes):
+            return  # server permitted the write (a free write within this client's cap)
+        # Server rejected: typically free tier over cap (spec 5.1 wording).
         raise CapExceededError(
-            f"Your {tier} tier doesn't permit this write. "
-            f"Current memory size: {current / 1024:.1f} KB. "
-            f"Cap: {(cap_bytes or self._cap) / 1024:.1f} KB.",
+            over_cap_message(current, cap_bytes or self._cap) if not is_paid(tier) else (
+                f"Your {tier} tier doesn't permit this write. "
+                f"Current memory size: {current / 1024:.1f} KB. "
+                f"Cap: {(cap_bytes or self._cap) / 1024:.1f} KB."),
             current_size=current,
             cap=cap_bytes or self._cap,
             proposed_delta=proposed_delta_bytes,
@@ -1005,8 +1273,8 @@ class CapGate:
         different account — including a null-account forged uncapped entry —
         could be read as this account's cap, reporting uncapped for a free user.
         """
-        cached = self._cache.load()
-        if (cached and cached.is_fresh
+        cached = self._cached()
+        if (cached and self._fresh(cached)
                 and cached.account_id == self.account_id):
             # SEC-13: never honor a null-account "uncapped" entry
             # (cap_bytes=None, account_id=None) for a free/unactivated user. A
@@ -1015,7 +1283,7 @@ class CapGate:
             # Mirrors the guard in check() / check_total().
             if not (cached.cap_bytes is None and self.account_id is None):
                 if cached.cap_bytes is not None or self._cache_uncapped_trusted():
-                    return cached.cap_bytes
+                    return self._free_cap(cached.cap_bytes, cached.cap_basis)
         if is_paid(self._hint):
             return None
         return self._cap

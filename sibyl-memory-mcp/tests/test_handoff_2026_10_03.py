@@ -100,10 +100,10 @@ def test_m1_computer_limit_read_only() -> None:
 def test_m2_cap_exceeded() -> None:
     p = _payload(CapExceededError("over the cap", current_size=6, cap=5))
     assert p["code"] == "CAP_EXCEEDED" and p["message"] == "over the cap"
-    assert p["recovery"] == "Run `sibyl upgrade` to lift the 5 MB free-tier cap."
+    assert p["recovery"].startswith("Run `sibyl upgrade` to lift the 1.5 MB free-tier cap")
     assert p["upgrade_url"].startswith("https://")
     assert p["next"] == "sibyl upgrade"
-    assert p["human_action"].startswith("the free 5 MB memory cap is full; Pro is a purchase")
+    assert p["human_action"].startswith("the free 1.5 MB memory cap is full; Pro is a purchase")
 
 
 def test_m2_cap_exceeded_client_too_old_denial() -> None:

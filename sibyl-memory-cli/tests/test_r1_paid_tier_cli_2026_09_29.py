@@ -320,7 +320,7 @@ def test_refresh_reports_the_upgrade_and_what_it_refreshed(home, sm, test_signer
     assert cli.main(_acct(sm) + ["refresh"]) == 0
     out = capsys.readouterr().out
     assert "free -> pro (stake)" in out
-    assert "5 MB -> none" in out
+    assert "1.5 MB -> none" in out
     assert "computers" in out and "2 of 10" in out
     assert "procedures" in out and (home / ".claude" / "skills" / "sibyl-save" / "SKILL.md").exists()
     assert "Hooks and shims are the same on every plan" in out

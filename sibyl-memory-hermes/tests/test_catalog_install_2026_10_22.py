@@ -60,6 +60,29 @@ def test_catalog_declares_both_packages_with_upper_bounds() -> None:
         assert ">=" in lines[0] and "<" in lines[0].split(">=", 1)[1], lines[0]
 
 
+def test_catalog_bounds_admit_this_release_and_its_client_floor() -> None:
+    # The catalog installs from these bounds. They said client <0.11 while
+    # hermes 0.6.2 needs client >=0.11.0, so a catalog install could only
+    # resolve to the previous hermes release (checker pass 2026-12-08).
+    import re
+
+    def tup(v: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in v.split("."))
+
+    pyproject = (PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    need = {"sibyl-memory-hermes": tup(_pyproject_version()),
+            "sibyl-memory-client": tup(re.search(r'"sibyl-memory-client>=([0-9.]+)"',
+                                                 pyproject).group(1))}
+    text = (CATALOG / "plugin.yaml").read_text(encoding="utf-8")
+    for pkg, version in need.items():
+        m = re.search(rf"- {pkg}>=([0-9.]+),<([0-9.]+)", text)
+        assert m, pkg
+        assert tup(m.group(1)) <= version < tup(m.group(2)), (pkg, m.group(0), version)
+    # the catalog must not resolve to a hermes release older than this one's
+    # client floor allows: its hermes floor is this release
+    assert tup(re.search(r"- sibyl-memory-hermes>=([0-9.]+)", text).group(1)) == need["sibyl-memory-hermes"]
+
+
 def test_tool_call_names_the_missing_package_when_sdk_absent(monkeypatch) -> None:
     # sys.modules[name] = None makes `import sibyl_memory_hermes` raise ImportError,
     # which is what a catalog install without its dependencies hits.

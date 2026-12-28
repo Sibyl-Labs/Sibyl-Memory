@@ -1067,7 +1067,8 @@ def _(ctx):
     return ["memory", "recall", "people", "ada"]
 
 
-@scenario("A2 recall, missing", "sibyl memory list", None, ["sibyl init"])
+# R13 (2026-12-08): a handoff keeps the user's --db ({db} is this store's path).
+@scenario("A2 recall, missing", "sibyl --db {db} memory list", None, ["sibyl init"])
 def _(ctx):
     _seed_store(ctx)
     return ["memory", "recall", "people", "nobody"]
@@ -1621,6 +1622,8 @@ def test_row(sid, ctx, capsys) -> None:
         # the one known stderr line: a debloat config warning (spec 4.2)
         err = "\n".join(ln for ln in err.splitlines() if "(defaults used)" not in ln)
     h = assert_convention(cap.out, err)
+    import shlex
+    nxt = nxt.replace("{db}", shlex.quote(str(ctx.tmp / "memory.db")))
     assert h["next"] == nxt, (sid, cap.out[-1500:])
     if human is None:
         assert h["human"] is None, (sid, h["block"])
@@ -1930,7 +1933,13 @@ def test_finding_2_save_fact_over_the_cap_is_not_a_traceback(tmp_path, monkeypat
     from sibyl_memory_cli import lifecycle_cli as LC
     from sibyl_memory_client.exceptions import CapExceededError
 
+    from sibyl_memory_client.exceptions import NotFoundError
+
     class C:
+        # W10 (2026-12-07): `save --fact` looks up the legacy and new keys first.
+        def get_entity(self, category, name):
+            raise NotFoundError(f"entity {category}/{name} not found")
+
         def set_entity(self, *a, **k):
             raise CapExceededError("You're past the 5 MB free-tier cap.", current_size=1, cap=1)
     monkeypatch.setattr(LC, "_client", lambda args: C())

@@ -70,8 +70,11 @@ def test_release_train_versions_and_floors():
     mcp = _version(ROOT / "sibyl-memory-mcp" / "pyproject.toml")
     hermes = _version(ROOT / "sibyl-memory-hermes" / "pyproject.toml")
     cli = _version(ROOT / "sibyl-memory-cli" / "pyproject.toml")
-    # Patch releases move one package at a time (cli 0.6.1/0.6.2, mcp 0.4.1 README-only),
-    # so pin the train and compare dependency floors by major.minor.
+    # Rule (W12, panel review 2026-12-07): every dependency floor is compared
+    # to the package version by major.minor only, and a floor is never above
+    # the version it names. Patch releases move one package at a time (cli
+    # 0.6.1/0.6.2, mcp 0.4.1 README-only, hermes 0.6.1 README-only), so a
+    # floor of x.y.0 stays valid for every x.y.z.
     # cli 0.7.0 + mcp 0.4.2 (2026-11-13): setup deepseek, doctor harness checks,
     # server instructions.
     # Panel fix 32 (2026-11-14): no hand-edited version literals. Each
@@ -84,11 +87,16 @@ def test_release_train_versions_and_floors():
         except Exception:
             continue          # not installed in this environment
         assert got == want, dist
-    for pkg in ("sibyl-memory-mcp", "sibyl-memory-hermes", "sibyl-memory-cli"):
-        assert _floor(ROOT / pkg / "pyproject.toml", "sibyl-memory-client") == client, pkg
-    assert _floor(ROOT / "sibyl-memory-mcp" / "pyproject.toml", "sibyl-memory-hermes") == hermes
-    assert _floor(ROOT / "sibyl-memory-cli" / "pyproject.toml", "sibyl-memory-hermes") == hermes
-    assert _floor(ROOT / "sibyl-memory-cli" / "pyproject.toml", "sibyl-memory-mcp")[:2] == mcp[:2]
+    floors = [(ROOT / pkg / "pyproject.toml", "sibyl-memory-client", client)
+              for pkg in ("sibyl-memory-mcp", "sibyl-memory-hermes", "sibyl-memory-cli")]
+    floors += [(ROOT / "sibyl-memory-mcp" / "pyproject.toml", "sibyl-memory-hermes", hermes),
+               (ROOT / "sibyl-memory-cli" / "pyproject.toml", "sibyl-memory-hermes", hermes),
+               (ROOT / "sibyl-memory-cli" / "pyproject.toml", "sibyl-memory-mcp", mcp)]
+    for pyproject, dep, version in floors:
+        floor = _floor(pyproject, dep)
+        label = f"{pyproject.parent.name} -> {dep}"
+        assert floor[:2] == version[:2], label
+        assert floor <= version, label
 
 
 def _import_with_client(client_src: Path) -> subprocess.CompletedProcess:
@@ -237,3 +245,15 @@ def test_unknown_parameter_names_are_bounded_and_never_values():
     assert is_error and SECRET not in text
     assert payload["missing"] == ["category", "name"]
     assert len(payload["unknown"]) <= 10
+
+
+def test_registry_manifest_names_the_package_version():
+    # server.json is what the MCP registry reads; it still said 0.4.2 after the
+    # 0.5.0 bump (checker pass 2026-12-08).
+    import json
+    root = Path(__file__).resolve().parents[1]
+    version = re.search(r'^version = "([0-9.]+)"', (root / "pyproject.toml").read_text(), re.M).group(1)
+    manifest = json.loads((root / "server.json").read_text())
+    assert manifest["version"] == version
+    assert [p["version"] for p in manifest["packages"]] == [version]
+

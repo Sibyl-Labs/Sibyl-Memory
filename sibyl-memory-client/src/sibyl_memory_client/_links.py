@@ -818,7 +818,10 @@ def _public(state: dict) -> dict:
 def _preview_text(raw: Any) -> str:
     if raw is None:
         return ""
-    text = " ".join(str(raw).split())
+    # R1: mask the whole fetched text before the cut, so the cut never splits
+    # a credential into a fragment no pattern can recognize.
+    from .redact import mask_text
+    text = mask_text(" ".join(str(raw).split()))[0]
     return text[:PREVIEW_CHARS]
 
 
@@ -1158,7 +1161,8 @@ def hub_members(conn: sqlite3.Connection, tenant: str, kind: str, key: str, *,
             m = {}
         title = m.get("title")
         if isinstance(title, str):
-            title = title[:100]
+            from .redact import mask_text
+            title = mask_text(title)[0][:100]
         out.append({"dsid": k, "category": cat, "date": m.get("date"),
                     "role": m.get("role"), "title": title})
     return out

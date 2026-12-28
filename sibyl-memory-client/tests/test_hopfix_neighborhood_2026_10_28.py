@@ -8,6 +8,8 @@ the caller can tell truncation). doc_neighborhood builds the recall payload.
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from sibyl_memory_client import MemoryClient, entity_ref
@@ -27,6 +29,9 @@ def _own(c: MemoryClient, kind: str, key: str, docs: list[str], body=None) -> No
     for i, d in enumerate(docs):
         c.link(entity_ref(kind, key), entity_ref("email", d), "source_of",
                metadata={"date": f"2026-01-{i + 1:02d}", "role": "sender", "title": f"{d} title"})
+        # hub_members orders by created_at (millisecond resolution), then a random
+        # id: two links written inside one millisecond come back in either order.
+        time.sleep(0.002)
 
 
 @pytest.fixture

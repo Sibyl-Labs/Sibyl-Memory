@@ -276,6 +276,24 @@ AFTER INSERT ON journal_events BEGIN
   );
 END;
 
+-- v7 (0.11.0, 2026-12-07): journal_events_fts follows deletes and updates, so a
+-- delete or a tenant adoption is a plain base-table write and the journal
+-- index never keeps text the base table no longer has.
+CREATE TRIGGER IF NOT EXISTS journal_events_ad_fts
+AFTER DELETE ON journal_events BEGIN
+  DELETE FROM journal_events_fts WHERE rowid = old.rowid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS journal_events_au_fts
+AFTER UPDATE ON journal_events BEGIN
+  DELETE FROM journal_events_fts WHERE rowid = old.rowid;
+  INSERT INTO journal_events_fts(rowid, ts, payload, tenant_id, event_id)
+  VALUES (new.rowid, new.ts,
+    COALESCE(new.evaluated, '') || ' ' || COALESCE(new.acted, '') || ' ' ||
+      COALESCE(new.forward, '') || ' ' || COALESCE(new.extra, ''),
+    new.tenant_id, new.id);
+END;
+
 -- ============================================================================
 -- Schema version tracking
 -- ============================================================================
@@ -458,3 +476,14 @@ VALUES (6, 'sibyl-memory-client v6. Adds memory_links: typed, directed edges bet
 -- belongs to search, not to the memory_links migration transaction.
 CREATE INDEX IF NOT EXISTS entities_tenant_lname
   ON entities (tenant_id, lower(name));
+
+-- ============================================================================
+-- Schema v7 (0.11.0, panel review 2026-12-07)
+-- ============================================================================
+-- (2026-12-13) The purge audit table this release first had (memory_purges)
+-- went with purge itself. v7 never shipped with it; a store opened by a
+-- pre-release build keeps its empty table, which nothing reads or writes, and
+-- restore never reloads it (backup.BASE_TABLES).
+
+INSERT OR IGNORE INTO sibyl_memory_schema_version (version, description)
+VALUES (7, 'sibyl-memory-client v7 (0.11.0). Adds sibyl_memory_usage (content-byte counter the free-tier cap reads, maintained by triggers generated in usage.py), journal_events delete/update FTS triggers, and reshapes search_shadow to an external-content trigram index over the search_shadow_src view with the search_shadow_map key table (shadow.py). Additive for base tables.');

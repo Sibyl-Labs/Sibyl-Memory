@@ -343,13 +343,13 @@ def test_dropped_shadow_trigger_self_heals_on_next_open(tmp_path, monkeypatch):
     conn.close()
     assert _user_version(path) == _SHADOW_MARKER          # marker untouched
     assert table_present                                  # table still there
-    assert dropped_count == len(shadow.SHADOW_TRIGGER_NAMES) - 1 == 9
+    assert dropped_count == len(shadow.SHADOW_TRIGGER_NAMES) - 1 == 11  # 12 since v7
     assert not (dropped_count == len(shadow.SHADOW_TRIGGER_NAMES))  # incomplete
 
     # reopen: table present + marker current, triggers incomplete -> self-heal.
     c2 = MemoryClient.local(path, tenant_id="t1")
     with c2.storage.connection() as conn:
-        assert shadow.shadow_trigger_count(conn) == 10           # recreated
+        assert shadow.shadow_trigger_count(conn) == 12           # recreated (12 since v7)
         assert shadow.shadow_triggers_complete(conn)
         assert shadow.shadow_table_exists(conn)
         # existing row survived the DELETE+re-backfill (shadow still consistent)

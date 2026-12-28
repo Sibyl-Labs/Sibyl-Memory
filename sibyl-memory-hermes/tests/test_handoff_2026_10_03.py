@@ -105,7 +105,7 @@ def test_h5_cap_exceeded_keeps_the_class_name_only(entitled_test_home, tmp_path,
     out = json.loads(a.handle_tool_call("sibyl_list", {}))
     assert out["error"] == "CapExceededError"
     assert out["next"] == "sibyl upgrade"
-    assert out["human_action"].startswith("the free 5 MB memory cap is full")
+    assert out["human_action"].startswith("the free 1.5 MB memory cap is full")
     assert "must not leak" not in json.dumps(out)
 
 

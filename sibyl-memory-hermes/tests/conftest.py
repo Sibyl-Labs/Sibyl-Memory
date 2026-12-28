@@ -104,3 +104,14 @@ def pytest_sessionfinish(session, exitstatus):
     if changed:
         print(f"\nREAL HOME CHANGED during the test session: {changed}")
         session.exitstatus = 1
+
+
+# ---- free-cap grace window (cap cutover 2026-12-14) ------------------------
+# tiers.FREE_CAP_EFFECTIVE_AT is a date baked into the release. No test may
+# depend on where the wall clock sits relative to it: by default every test
+# runs AFTER it (the final behavior, the free cap clamps every server answer);
+# a window test sets the attribute itself (monkeypatch) to a time in the future.
+@pytest.fixture(autouse=True)
+def _free_cap_window_closed(monkeypatch):
+    from sibyl_memory_client import tiers as _cap_tiers
+    monkeypatch.setattr(_cap_tiers, "FREE_CAP_EFFECTIVE_AT", 0)

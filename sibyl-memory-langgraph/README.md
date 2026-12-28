@@ -41,6 +41,12 @@ names = store.list_namespaces(prefix=("memories",))
 | `key` | entity `name` |
 | `value` dict | entity `body` (JSON) |
 
+## Dependencies
+
+`langgraph-checkpoint>=4.1.1,<5` (0.3.1). Versions below 4.1.1 are affected by
+PYSEC-2026-1527, PYSEC-2026-2574 and PYSEC-2026-2573, and the earlier `<3` pin
+could not be installed next to current LangGraph.
+
 ## Scope
 
 - Long-term **Store** only (not a checkpointer).
@@ -116,7 +122,7 @@ inherits the posture of the underlying `sibyl-memory-client`, which talks to
   computer's access (account id,
   this computer's sign-in token, plugin version, OS family; no memory content);
 - the size check when a free account nears its cap (account id, sign-in
-  token, the database's byte size and the proposed delta, and this computer's
+  token, the byte size of the stored content and the proposed delta, and this computer's
   signed access token: account id, tier, cap, device hash, account flags; no
   personal data);
 - a debounced usage heartbeat: an aggregate operation **count** only, never

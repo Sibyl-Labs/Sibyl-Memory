@@ -12,7 +12,7 @@ pip install sibyl-memory-mcp
 
 Sibyl Memory runs on Linux, macOS (Apple Silicon and Intel), and Windows through WSL2. Native Windows is not supported.
 
-**Upgrading.** The packages ship as one release train (client 0.10.0, mcp 0.4.2, hermes 0.6.1, cli 0.7.0), and each one requires the client of its own release. Upgrade them together, never one alone:
+**Upgrading.** The packages ship as one release train (client 0.11.0, mcp 0.5.0, hermes 0.6.2, cli 0.8.0, langgraph 0.3.1), and each one requires the client of its own release. Upgrade them together, never one alone:
 
 ```bash
 sibyl update --apply
@@ -42,7 +42,7 @@ The server still starts and lists its 15 tools, so your agent can see them and l
 
 Successful results can carry a one-line `notice` (for example "Sibyl Memory has not reached the server for 8 days ...", or a reminder to confirm your email), at most once a day per message.
 
-> **Privacy disclosure.** Your memory content never leaves the machine. The plugin talks to `api.sibyllabs.org` for these things only: activation (`sibyl init`); an account check-in that renews this computer's access (about once an hour on Free, about once a day on Pro) (account id, this computer's sign-in token, plugin version, OS family; no memory content); a size check when a free account nears its cap (account id, sign-in token, the database's byte size and the proposed delta); and, unless you opt out with `SIBYL_MEMORY_TELEMETRY=0`, an aggregate count of memory operations. The size check and the count also carry this computer's signed access token (account id, tier, cap, device hash, account flags; no personal data). An account is required to use the memory tools; your local data is always readable with `sibyl memory`.
+> **Privacy disclosure.** Your memory content never leaves the machine. The plugin talks to `api.sibyllabs.org` for these things only: activation (`sibyl init`); an account check-in that renews this computer's access (about once an hour on Free, about once a day on Pro) (account id, this computer's sign-in token, plugin version, OS family; no memory content); a size check when a free account nears its cap (account id, sign-in token, the byte size of the stored content and the proposed delta); and, unless you opt out with `SIBYL_MEMORY_TELEMETRY=0`, an aggregate count of memory operations. The size check and the count also carry this computer's signed access token (account id, tier, cap, device hash, account flags; no personal data). An account is required to use the memory tools; your local data is always readable with `sibyl memory`.
 
 ## Add to Claude Code
 
@@ -198,6 +198,15 @@ take the `match: "name"` hit, `memory_neighbors(hub, tier="reference")`, then
 
 Full docs at [docs.sibyllabs.org/memory/integrations](https://docs.sibyllabs.org/memory/integrations).
 
+## Credentials
+
+Keys belong in a secret manager such as Doppler; memory stores key names only, never values. Memory is not a secret store. If a setting matters, record only that it exists (for example: "OPENAI_API_KEY is set in Doppler, project web, config dev"). If a credential does end up in memory, Sibyl Memory masks it every time memory is read, so it does not come back out. To erase it from disk, delete the memory (forgetting only archives it), then run `sibyl memory compact` in a terminal.
+
+Every read tool returns a stored credential masked (`[redacted:<kind>:<last4>]`); a search hit
+that holds one has no snippet, and a query that holds a whole key finds nothing. Write tools store
+values as given; when a name, key or body looks like a credential the result carries a `note`
+telling the agent to keep keys in a secret manager and store only the key's name.
+
 ## Environment overrides
 
 | Var | Default | What it overrides |
@@ -213,7 +222,7 @@ Full docs at [docs.sibyllabs.org/memory/integrations](https://docs.sibyllabs.org
 
 ## Tier behavior
 
-- **Free tier**: the 15 tools work. Hard-capped at 5 MB of local storage. Writes that would push past the cap return `CAP_EXCEEDED` with an `upgrade_url`.
+- **Free tier**: the 15 tools work. Hard-capped at 1.5 MB of stored memory content (search indexes do not count; deleting frees room; forgotten memories count until you run `sibyl memory purge` in a terminal, which this server does not expose). Until January 15, 2027, Free accounts that existed before this release are held to 5 MB of stored content. Writes that would push past the cap return `CAP_EXCEEDED` with an `upgrade_url`.
 - **Pro** (`pro`): the same 15 tools, cap removed.
 
 The cap-gate runs against the **server-authoritative** tier: the local hint is the tier inside the server-signed entitlement (verified offline against a pinned public key), and the cap boundary is decided by the server. Editing a local file does not change either.

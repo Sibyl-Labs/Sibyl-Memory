@@ -58,6 +58,8 @@ __all__ = [
     "MAX_TOKENS_REPORTED",
     "ok_verdict",
     "no_match_verdict",
+    "refused_secret_verdict",
+    "REFUSED_SECRET",
     "empty_store_verdict",
     "abstained_on_verdict",
     "negation_abstain_verdict",
@@ -300,6 +302,10 @@ class Verdict:
     #: Flag SIBYL_MEMORY_RANKED_FALLBACK=1: ranked candidates appended by the long-query fallback.
     #: ``None`` = the fallback did not run; the key is then absent from as_dict().
     ranked_appended: int | None = None
+    #: Additive: why the query itself was refused before any search ran
+    #: (``REFUSED_SECRET``: it looks like a credential). ``None`` = not refused;
+    #: the key is then absent from as_dict().
+    refused: str | None = None
 
     # -- constructors are the module-level helpers below; use those. --
 
@@ -347,6 +353,8 @@ class Verdict:
         }
         if self.ranked_appended is not None:
             d["ranked_appended"] = self.ranked_appended
+        if self.refused is not None:
+            d["refused"] = self.refused
         d["abstained"] = self.abstained
         d["recovery"] = self.recovery
         d["explain"] = self.explain()
@@ -360,6 +368,18 @@ def ok_verdict(**kw) -> Verdict:
 
 def no_match_verdict(**kw) -> Verdict:
     return Verdict(code=VerdictCode.NO_MATCH, **kw)
+
+
+#: ``Verdict.refused`` for a query that looks like a credential (R2).
+REFUSED_SECRET = "secret_shaped"
+#: The one sentence every surface gives for it (search, search_entities,
+#: multi_record_search): explain() returns it, so the wording cannot drift.
+REFUSED_SECRET_TEXT = "Search refused: the query looks like a credential."
+
+
+def refused_secret_verdict(**kw) -> Verdict:
+    """R2: the query holds a credential and is never run."""
+    return Verdict(code=VerdictCode.NO_MATCH, tokens_total=0, refused=REFUSED_SECRET, **kw)
 
 
 def empty_store_verdict(**kw) -> Verdict:
@@ -434,6 +454,8 @@ def explain(v: Verdict) -> str:
     if v.code is VerdictCode.EMPTY_STORE:
         return "Nothing was returned because this memory store holds no rows yet."
     if v.code is VerdictCode.NO_MATCH:
+        if v.refused == REFUSED_SECRET:
+            return REFUSED_SECRET_TEXT
         if v.tokens_total == 0:
             return ("Nothing was returned because the query carried no searchable "
                     "terms (too short, or only stopwords).")
@@ -550,7 +572,7 @@ def refine_zero(client, results) -> "SearchResults":
     returned untouched.
     """
     v = getattr(results, "verdict", None)
-    if v is None or results or v.code is not VerdictCode.NO_MATCH:
+    if v is None or results or v.code is not VerdictCode.NO_MATCH or v.refused is not None:
         return results
     if store_is_empty(client):
         v.code = VerdictCode.EMPTY_STORE

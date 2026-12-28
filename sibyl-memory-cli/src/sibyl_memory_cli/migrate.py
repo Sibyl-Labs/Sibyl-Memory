@@ -157,6 +157,92 @@ class BackupResult:
     total_bytes: int = 0
     ok: bool = True
     error: Optional[str] = None
+    # W3 (2026-12-07): symlinked entries inside a copied folder are not
+    # followed; their backup-relative paths are listed here.
+    skipped: list[str] = field(default_factory=list)
+
+
+def default_backup_parent(home: Optional[Path] = None) -> Path:
+    """Where migration backups go unless --backup-dir says otherwise:
+    ``~/.sibyl-memory/backups/migrate`` (private, inside the plugin home)."""
+    home = Path(home).expanduser() if home else Path.home()
+    return home / ".sibyl-memory" / "backups" / "migrate"
+
+
+def _private_mkdir(d: Path, created: list[Path]) -> None:
+    """Create ``d`` and any missing parents 0700 (umask-proof), recording each
+    directory this call created. An existing directory is left as it is."""
+    missing = []
+    cur = Path(d)
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for m in reversed(missing):
+        try:
+            os.mkdir(m, 0o700)
+        except FileExistsError:
+            continue
+        os.chmod(m, 0o700)
+        created.append(m)
+
+
+def _copy_private(src: Path, dst: Path) -> int:
+    """Copy the bytes of ``src`` into a NEW 0600 file ``dst`` (O_EXCL, never
+    through an existing path), keep the mtime, fsync. Returns bytes copied."""
+    fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o600)
+    n = 0
+    try:
+        with open(src, "rb") as fin:
+            while True:
+                chunk = fin.read(1 << 20)
+                if not chunk:
+                    break
+                os.write(fd, chunk)
+                n += len(chunk)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(dst, 0o600)
+    try:
+        st = os.stat(src)
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
+    return n
+
+
+def _copy_tree_private(src: Path, dst: Path, rel: str, created: list[Path],
+                       skipped: list[str]) -> tuple[int, int]:
+    """Copy a directory: every directory 0700, every file 0600, symlinked
+    entries skipped (recorded). Returns (source bytes, copied bytes) over the
+    regular files actually copied."""
+    _private_mkdir(dst, created)
+    src_total = dst_total = 0
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rroot = Path(root)
+        rel_root = rroot.relative_to(src)
+        keep_dirs = []
+        for dn in sorted(dirs):
+            sp = rroot / dn
+            if sp.is_symlink():
+                skipped.append(str(Path(rel) / rel_root / dn))
+                continue
+            keep_dirs.append(dn)
+            _private_mkdir(dst / rel_root / dn, created)
+        dirs[:] = keep_dirs
+        for fn in sorted(files):
+            sp = rroot / fn
+            if sp.is_symlink() or not sp.is_file():
+                skipped.append(str(Path(rel) / rel_root / fn))
+                continue
+            size = sp.stat().st_size
+            copied = _copy_private(sp, dst / rel_root / fn)
+            src_total += size
+            dst_total += copied
+    return src_total, dst_total
 
 
 def backup_dir_name(now: Optional[datetime] = None) -> str:
@@ -166,31 +252,41 @@ def backup_dir_name(now: Optional[datetime] = None) -> str:
 
 def run_backup(files: list[FoundFile], dest_parent: Path, *, now: Optional[datetime] = None) -> BackupResult:
     """Copy each found file/dir into a fresh timestamped backup folder under dest_parent.
-    Verifies byte counts. Never modifies sources. Aborts (ok=False) on first failure."""
+    Verifies byte counts. Never modifies sources. Aborts (ok=False) on first failure.
+
+    W3 (2026-12-07): the backup is private whatever the umask: the backup root
+    and every directory under it are 0700, every file 0600 (created O_EXCL,
+    bytes copied, mtime kept, fsynced). A found top-level file that is a
+    symlink is followed (a CLAUDE.md linked from a dotfiles repo) and copied as
+    a regular file; symlinked entries INSIDE a copied folder are not followed
+    and are listed in ``skipped``."""
     dest_parent = Path(dest_parent).expanduser()
     backup = dest_parent / backup_dir_name(now)
     res = BackupResult(backup_dir=backup)
+    created: list[Path] = []
     try:
-        backup.mkdir(parents=True, exist_ok=False)
+        if backup.exists() or backup.is_symlink():
+            raise FileExistsError(f"{backup} already exists")
+        # Parents (e.g. ~/.sibyl-memory/backups/migrate) are created 0700 when
+        # missing; an existing parent of the person's choosing is left as is.
+        _private_mkdir(dest_parent, created)
+        if backup.exists() or backup.is_symlink():
+            raise FileExistsError(f"{backup} already exists")
+        from sibyl_memory_client._fsio import ensure_private_dir
+        ensure_private_dir(backup)
+        created.append(backup)
     except Exception as e:
         res.ok = False; res.error = f"could not create backup dir: {e}"
         return res
     for f in files:
         target = backup / f.rel
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _private_mkdir(target.parent, created)
             if f.is_dir:
-                shutil.copytree(f.path, target, dirs_exist_ok=True)
-                src_sz, dst_sz = _tree_size(f.path), _tree_size(target)
-                # CLI-9: fsync every copied file in the tree so the backup is
-                # durable before we ever trim an original.
-                for cf in target.rglob("*"):
-                    if cf.is_file():
-                        _fsync_path(cf)
+                src_sz, dst_sz = _copy_tree_private(f.path, target, f.rel, created, res.skipped)
             else:
-                shutil.copy2(f.path, target)
-                src_sz, dst_sz = f.path.stat().st_size, target.stat().st_size
-                _fsync_path(target)  # CLI-9: durable copy before any trim
+                src_sz = f.path.stat().st_size      # follows a top-level symlink
+                dst_sz = _copy_private(f.path, target)
             if src_sz != dst_sz:
                 res.ok = False; res.error = f"byte mismatch on {f.rel} ({src_sz} != {dst_sz})"
                 return res
@@ -198,6 +294,13 @@ def run_backup(files: list[FoundFile], dest_parent: Path, *, now: Optional[datet
         except Exception as e:
             res.ok = False; res.error = f"copy failed on {f.rel}: {type(e).__name__}: {e}"
             return res
+    # Every directory this call created is 0700 (explicit chmod: mkdir's mode
+    # is filtered through the umask on some platforms).
+    for d in created:
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
     # CLI-9: fsync the backup directory itself so its directory entries (the
     # newly-created files) are persisted, not just the file contents.
     _fsync_path(backup)
@@ -232,19 +335,54 @@ def wire_instructions(harness: str) -> list[str]:
 # 4. Extraction handoff — the harness does the semantic work, from the backup
 # ----------------------------------------------------------------------
 
-def extraction_prompt(harness: str, backup_dir: Path) -> str:
+# W3 (2026-12-07): harness settings files are backed up (the wirers edit them)
+# but are NEVER named as extraction sources: they can hold API keys and tokens.
+CREDENTIAL_CONFIGS = frozenset({".claude/settings.json", ".codex/config.toml", ".hermes/config.yaml"})
+
+# The memory tool each harness actually has: the MCP server's memory_remember
+# everywhere except Hermes, whose adapter tool is sibyl_remember.
+EXTRACTION_TOOL = {"claude-code": "memory_remember", "codex": "memory_remember",
+                   "generic": "memory_remember", "hermes": "sibyl_remember"}
+
+NEVER_STORE_LINE = ("Never store the value of any key, token, password or secret, and skip every "
+                    "env, api_key, token or secret field. Keys belong in a secret manager such as "
+                    "Doppler. If a setting matters, record only that it exists and what it is "
+                    "called.")
+
+
+def _is_credential_config(rel: str) -> bool:
+    r = str(rel).replace("\\", "/")
+    return any(r == c or r.endswith("/" + c) for c in CREDENTIAL_CONFIGS)
+
+
+def extraction_prompt(harness: str, backup_dir: Path, files: Optional[list[str]] = None) -> str:
     """Tailored backup-first prompt the user runs IN their harness. Reads only from
-    the backup; never edits live files. Mirrors the beta-page conventions."""
-    tool = "sibyl_remember" if harness in ("claude-code", "codex") else "your memory tool"
+    the backup; never edits live files. Mirrors the beta-page conventions.
+
+    W3: names the harness's real memory tool, lists the exact backup-relative
+    files to read (``files`` minus the credential-bearing settings files), and
+    tells the agent never to store a credential."""
+    tool = EXTRACTION_TOOL.get(harness, "memory_remember")
+    sources = [f for f in (files or []) if not _is_credential_config(f)]
+    if sources:
+        listing = "".join(f"  - {f}\n" for f in sources)
+        where = (f"Read ONLY from the backup folder at {backup_dir} (never touch my live "
+                 f"files), and only these files in it; ignore every other file in that "
+                 f"folder:\n{listing}")
+    else:
+        where = (f"Read ONLY from the backup folder at {backup_dir} (never touch my live "
+                 f"files), and only its memory and instruction files; skip settings and "
+                 f"config files.\n")
     return (
-        f"Read ONLY from the backup folder at {backup_dir} (never touch my live files). "
-        "For every piece of accumulated memory in those files (facts and configs, preferences "
-        "and patterns, project context, people and relationship notes), write each one into Sibyl "
+        where
+        + "For every piece of accumulated memory in those files (facts, preferences and "
+        "patterns, project context, people and relationship notes), write each one into Sibyl "
         f"Memory using {tool}:\n"
-        "  - facts/configs/env: structured key-value content\n"
+        "  - facts: structured key-value content\n"
         "  - preferences/patterns: tagged as preference\n"
         "  - project context/history: under a project namespace\n"
         "  - people/relationships: with the person's name as context\n"
+        + NEVER_STORE_LINE + "\n"
         "Do not edit, trim, or delete any live file. When done, tell me how many entries you wrote "
         "in each category."
     )
@@ -338,7 +476,8 @@ def verify_new_entries(db_path: Path, baseline_total: int) -> dict:
         finally:
             con.close()
         out["new_total"] = max(0, int(total) - int(baseline_total))
-        out["by_category"] = {r["category"]: int(r["c"]) for r in cats}
+        from sibyl_memory_client.redact import mask
+        out["by_category"] = mask({r["category"]: int(r["c"]) for r in cats})  # names are stored text
         out["ok"] = out["new_total"] > 0
     except sqlite3.Error as e:
         out["error"] = str(e)
@@ -502,7 +641,8 @@ def run_guided_setup(*, home=None, cwd=None, db_path=None, backup_parent=None,
     io = io or GuidedIO()
     home = Path(home).expanduser() if home else Path.home()
     db_path = Path(db_path).expanduser() if db_path else (home / ".sibyl-memory" / "memory.db")
-    backup_parent = Path(backup_parent).expanduser() if backup_parent else home
+    backup_parent = (Path(backup_parent).expanduser() if backup_parent
+                     else default_backup_parent(home))
     # Agent handoff (spec 2026-10-03 rows N4 to N10): `handoff` is the block of
     # a failing phase; `later` collects follow-ups for the final block.
     report: dict = {"ok": True, "phases": {}, "later": []}
@@ -526,6 +666,10 @@ def run_guided_setup(*, home=None, cwd=None, db_path=None, backup_parent=None,
                      "another with --backup-dir"}
         return report
     io.say(f"Backed up {len(bk.files)} files -> {bk.backup_dir} (originals untouched)")
+    if bk.skipped:
+        report["phases"]["backup"]["skipped"] = list(bk.skipped)
+        io.say(f"Not copied (symlinks inside a copied folder are not followed): "
+               f"{', '.join(bk.skipped[:10])}{' ...' if len(bk.skipped) > 10 else ''}")
 
     # 2. detect + auto-wire each present harness; fall back to instructions
     if wirers is None:
@@ -566,7 +710,7 @@ def run_guided_setup(*, home=None, cwd=None, db_path=None, backup_parent=None,
         extract_fn(bk.backup_dir, db_path)
     else:
         io.say("Run this in your agent (it reads the backup, writes to Sibyl):")
-        io.say(extraction_prompt(target, bk.backup_dir))
+        io.say(extraction_prompt(target, bk.backup_dir, files=bk.files))
         io.pause("After it finishes, press Enter to verify")
         if io.last_eof:
             io.say("no terminal to wait on: verify runs now and will count 0; after your agent runs "

@@ -468,6 +468,11 @@ def _is_renamer(text: str) -> bool:
     return "UPDATE {} SET {} " in t   # f"UPDATE {table} SET {col} = ..." (adoption doc renames)
 
 
+# Writers whose generic f"UPDATE {table} SET {cols}" never names a key column.
+# (purge.py:_redact_row was the only one; purge was dropped 2026-12-13.)
+_NOT_RENAMERS: set[str] = set()
+
+
 def test_every_business_key_renamer_calls_rename_endpoint() -> None:
     pkg = Path(sibyl_memory_client.__file__).parent
     renamers = []
@@ -480,6 +485,8 @@ def test_every_business_key_renamer_calls_rename_endpoint() -> None:
                 continue
             calls = {getattr(c.func, "attr", getattr(c.func, "id", None))
                      for c in ast.walk(fn) if isinstance(c, ast.Call)}
+            if f"{path.name}:{fn.name}" in _NOT_RENAMERS:
+                continue
             renamers.append(f"{path.name}:{fn.name}")
             assert "rename_endpoint" in calls, (
                 f"{path.name}:{fn.name} renames a business key without rewriting edges")

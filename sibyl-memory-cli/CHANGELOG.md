@@ -4,6 +4,74 @@ All notable changes to `sibyl-memory-cli` are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning follows
 [SemVer](https://semver.org/).
 
+## [0.8.0] - 2026-12-08
+
+Panel review release. Needs sibyl-memory-client 0.11.0 and sibyl-memory-hermes 0.6.2 (and, for
+the MCP extra, sibyl-memory-mcp 0.5.0). Upgrade all Sibyl Memory packages together.
+
+### Added
+- `sibyl memory check`, `backup`, `backups`, `restore` and `compact`. They need no account and no
+  network, and they reach a damaged file. `check` reports the file size, the stored content, the
+  last backup and the integrity verdict, and tells a damaged search index ("Your stored memories
+  are intact"; `check --rebuild-index` repairs it from your memories) from damaged data
+  (`restore --latest`). `backup` writes into the store's own folder
+  (`backups/store-<name>/`), keeps `--keep` (1 or more, default 5) and names what it removed.
+  `restore` (a file or `--latest`, which never picks the pre-restore safety copy) makes a safety
+  copy first and leaves the store as it was if the write fails. `compact` also rewrites the
+  search indexes from your memories and truncates the write-ahead log, so a memory you deleted
+  leaves no trace in the store's files; it exits 1, with `compact --yes` as the next command,
+  when another process held the store open. `--json` adds `indexes_scrubbed` and
+  `wal_truncated`.
+- `sibyl doctor` checks the memory database and shows the last backup; `doctor --fix` repairs a
+  damaged search index.
+- `sibyl memory` on a file that is not a database prints a warning and points at
+  `sibyl memory check` instead of a traceback; `sibyl memory list` on a damaged store prints what
+  it can read and exits 1.
+- Every handoff command keeps your `--db`.
+- `sibyl memory purge [<category> <name>] [--yes] [--json]` permanently deletes forgotten
+  (archived) memories to free space, then compacts. Terminal only. It never touches an active
+  memory, asks once (`--yes` is required without a terminal), and reports the memories deleted,
+  the cap room freed, the memory used and the file size before and after. No backup is taken
+  first, because it would keep the text you asked to erase; earlier backups still hold it.
+  `sibyl memory check` and `sibyl status` show a "forgotten" row when there is anything to purge.
+- `sibyl reminders cap off` stops the daily cap-change notice on this computer and
+  `sibyl reminders cap on` brings it back; `sibyl reminders` shows its state. The notice runs
+  until January 15, 2027 for a Free account that existed before this release and holds more than 1.5 MB,
+  once a day across every agent on the computer, also when the other reminders are off. After a
+  CLI command that wrote memory it is printed on stderr; the Claude Code session-start hook
+  carries it as context.
+- `sibyl status` shows a "Cap change" row in that case (every run, also with the notice off) and
+  sends one zero-delta size check for a signed-in Free account, so your account page shows a
+  fresh figure after you free space.
+
+### Changed
+- `sibyl status` labels the stored content "Memory used" (was "DB size"): the content of every
+  memory store on this computer, the figure the free cap counts, against 1.5 MB. The file size
+  is `sibyl memory check`'s row.
+
+### Fixed
+- `sibyl save --fact` could silently replace an earlier fact when two facts shared their first 60
+  characters or their only ASCII word. Each fact now gets its own key (`<slug>-<hash>`) and
+  nothing is overwritten; facts saved under the old keys are recognized. A key is built from the
+  masked text, so it never holds a credential, and no input ends in a traceback. A fact that
+  looks like a credential is saved as given and the command says to keep keys in a secret
+  manager.
+- The migrate handoff named a tool that does not exist in Claude Code and Codex
+  (`memory_remember` is the right one), and no longer asks the agent to import settings files that
+  can hold credentials: it lists the exact files to read and tells the agent never to store a
+  credential value (keys belong in a secret manager such as Doppler). Migration backups are
+  private (0700 directories, 0600 files) and live under `~/.sibyl-memory/backups/migrate` unless
+  `--backup-dir` says otherwise.
+
+### Tests
+- The migrate end-to-end test runs again in CI, and the CI deselect is gone.
+- The Claude Code hook contract test runs the installed Claude Code once, hermetically (a
+  throwaway home, a loopback stand-in for the API), against our exact hook output, and checks
+  the binary's debug log. From 2.1.346 the binary no longer carries its schema source as text,
+  so the old schema grep found nothing; the contract itself did not change (both contexts are
+  parsed and injected, Stop's `decision: block` continues the turn, the re-entry carries
+  `stop_hook_active: true`).
+
 ## [0.7.0] - 2026-11-14
 
 ### Added

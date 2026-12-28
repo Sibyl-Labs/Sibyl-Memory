@@ -4,6 +4,22 @@ All notable changes to `sibyl-memory-langgraph` are recorded here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning
 follows [SemVer](https://semver.org/).
 
+## [0.3.1] - 2026-12-08
+
+### Security
+- Depends on `langgraph-checkpoint>=4.1.1,<5` (was `>=2.0.0,<3`). Versions below 4.1.1 are
+  affected by PYSEC-2026-1527, PYSEC-2026-2574 and PYSEC-2026-2573, and the old pin could not be
+  installed next to current LangGraph. Upgrade.
+
+### Changed
+- Through sibyl-memory-client 0.11.0, a free store is capped at 1.5 MB of stored content (until
+  January 15, 2027, 5 MB for an account that existed before this release), an update that shrinks a value
+  is allowed over the cap, and a refused `put` raises `CapExceededError` with the new wording
+  (how much is stored, the cap, nothing deleted, the ways forward).
+
+### Tests
+- New CI job `langgraph-floor` runs the suite on Python 3.10 with `langgraph-checkpoint==4.1.1`.
+
 ## [0.3.0] - 2026-10-14
 
 Account-gated release.

@@ -386,7 +386,10 @@ def test_every_tenant_table_is_moved(tmp_path) -> None:
             if "tenant_id" in cols:
                 scoped.add(n)
     derived = {"entities_fts", "state_documents_fts", "reference_documents_fts",
-               "journal_events_fts", "search_shadow"}
+               "journal_events_fts", "search_shadow",
+               # v7 (2026-12-07): the shadow's key map; the base tables' UPDATE
+               # triggers re-key it, adoption never writes it directly.
+               "search_shadow_map"}
     assert scoped - derived == set(_adopt.TENANT_TABLES)
 
 

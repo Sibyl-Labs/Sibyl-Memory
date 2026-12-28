@@ -19,9 +19,9 @@ def _ver(text: str, pat: str) -> tuple[int, ...]:
 def test_client_floor_is_the_train_release():
     mine = (ROOT / "sibyl-memory-hermes" / "pyproject.toml").read_text()
     client = (ROOT / "sibyl-memory-client" / "pyproject.toml").read_text()
-    assert _ver(mine, r'^version = "([0-9.]+)"') == (0, 6, 1)
+    assert _ver(mine, r'^version = "([0-9.]+)"') == (0, 6, 2)
     assert (_ver(mine, r'"sibyl-memory-client>=([0-9.]+)"')
-            == _ver(client, r'^version = "([0-9.]+)"') == (0, 10, 0))
+            == _ver(client, r'^version = "([0-9.]+)"') == (0, 11, 0))
 
 
 def test_provider_imports_against_the_floor_client_tree():
@@ -32,3 +32,12 @@ def test_provider_imports_against_the_floor_client_tree():
     out = subprocess.run([sys.executable, "-c", code, str(src)],
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr[-2000:]
+
+
+def test_cli_and_mcp_require_this_hermes():
+    # R12 (2026-12-08): cli and mcp ship with hermes 0.6.2 (journal-only write
+    # redaction); an older hermes next to client 0.11.0 would import the
+    # removed redaction surface.
+    for pkg in ("sibyl-memory-cli", "sibyl-memory-mcp"):
+        text = (ROOT / pkg / "pyproject.toml").read_text()
+        assert _ver(text, r'"sibyl-memory-hermes>=([0-9.]+)"') == (0, 6, 2), pkg

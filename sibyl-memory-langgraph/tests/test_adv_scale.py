@@ -740,19 +740,23 @@ def test_abatch_worker_threads_close_cleanly():
 # ---------------------------------------------------------------------------
 
 def test_cap_exceeded_error_propagates_not_swallowed():
-    """Writes past the 2MB free-tier cap must raise CapExceededError — not
+    """Writes past the free-tier cap must raise CapExceededError, not
     silently succeed, not crash with an internal SQLite or StorageError, and
     not corrupt the DB (existing data must still be readable after the error).
+
+    The cap's size depends on the installed client (the floor this package
+    declares and every newer one), so this asserts only that it is hit within
+    30 writes of 250 KB.
     """
     path = _fresh_path()
     s = _new_store(path)
     try:
-        # ~250 KB per write; 2MB / 250KB ≈ 8 writes before cap.
-        # We allow up to 12 writes and assert cap is hit before 12.
+        # ~250 KB of content per write; every supported client's cap is hit
+        # well before 30 writes.
         payload = {"data": "x" * 250_000}
         cap_hit_at: int | None = None
 
-        for i in range(12):
+        for i in range(30):
             try:
                 s.put(("cap",), f"large{i}", payload)
             except CapExceededError:
@@ -765,7 +769,7 @@ def test_cap_exceeded_error_propagates_not_swallowed():
                 )
 
         assert cap_hit_at is not None, (
-            "Expected CapExceededError before 12 × 250KB writes (3MB > 2MB cap). "
+            "Expected CapExceededError before 30 x 250KB writes (7.5 MB of content). "
             "Cap may not be enforced, or the error is swallowed inside SibylStore."
         )
 

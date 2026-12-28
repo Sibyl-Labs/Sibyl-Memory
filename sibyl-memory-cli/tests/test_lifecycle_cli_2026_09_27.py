@@ -4,13 +4,12 @@
 Every test here fails on the pre-change tree: the `save`, `debloat`, `skills`,
 `reminders` and `hook` commands did not exist (argparse exits 2), the wirers
 wrote no shims, hooks or AGENTS.md block, and `sibyl status` had no lifecycle
-rows. Test 44 reads the installed Claude Code binary and is skipped without it.
+rows. Test 44 runs the installed Claude Code (hermetic) and is skipped without it.
 """
 from __future__ import annotations
 
 import builtins
 import json
-import mmap
 import os
 import re
 import shutil
@@ -257,8 +256,11 @@ def test_32_auto_asks_once_manual_removes_status_shows(proj, pro, home, capsys, 
 def test_33_save_fact_bare_and_capsule(proj, sm, capsys):
     assert cli.main(_acct(sm) + ["save", "--fact", "The deploy key lives in the vault"]) == 0
     out = capsys.readouterr().out
-    assert "Saved fact/the-deploy-key-lives-in-the-vault." in out
-    assert cli.main(_acct(sm) + ["memory", "recall", "fact", "the-deploy-key-lives-in-the-vault"]) == 0
+    # W10 (2026-12-07): the key is <slug48>-<sha256[:10]>, not the bare slug.
+    key = LC._fact_key("The deploy key lives in the vault")
+    assert key.startswith("the-deploy-key-lives-in-the-vault-")
+    assert f"Saved fact/{key}." in out
+    assert cli.main(_acct(sm) + ["memory", "recall", "fact", key]) == 0
     assert "The deploy key lives in the vault" in capsys.readouterr().out
     n = len(_client(sm).list_entities())
     assert cli.main(_acct(sm) + ["save"]) == 0
@@ -667,31 +669,140 @@ def _claude_binary() -> Path | None:
     return p if p.is_file() and p.stat().st_size > 1_000_000 else None
 
 
-def test_44_installed_claude_code_accepts_our_hook_output_shapes():
-    """Reads the installed binary's hook schemas (no session is started, no
-    hook is run): Stop's `decision` enum is approve|block with a `reason`
-    string, SessionStart and UserPromptSubmit take hookSpecificOutput.
-    additionalContext, the Stop input carries stop_hook_active, and settings
-    hook entries are {type: "command", command, timeout}."""
+def _stub_messages_api():
+    """A loopback stand-in for the Messages API: every request gets one short
+    streamed (or plain) assistant text turn. Returns (server, request counter)."""
+    import http.server
+    import threading
+    seen = {"n": 0}
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                body = {}
+            seen["n"] += 1
+            text = f"stub reply {seen['n']}"
+            model = body.get("model", "stub")
+            if not body.get("stream"):
+                out = json.dumps({"id": "msg_s", "type": "message", "role": "assistant", "model": model,
+                                  "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
+                                  "stop_sequence": None,
+                                  "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+
+            def ev(kind, data):
+                self.wfile.write(f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode())
+            ev("message_start", {"type": "message_start", "message": {
+                "id": f"msg_{seen['n']}", "type": "message", "role": "assistant", "model": model,
+                "content": [], "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            ev("content_block_start", {"type": "content_block_start", "index": 0,
+                                       "content_block": {"type": "text", "text": ""}})
+            ev("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                       "delta": {"type": "text_delta", "text": text}})
+            ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+            ev("message_delta", {"type": "message_delta",
+                                 "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                 "usage": {"output_tokens": 3}})
+            ev("message_stop", {"type": "message_stop"})
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, seen
+
+
+def test_44_installed_claude_code_accepts_our_hook_output_shapes(tmp_path):
+    """Runs the installed Claude Code once, hermetically, with hooks that print
+    EXACTLY what `sibyl hook` prints (H._context for SessionStart and
+    UserPromptSubmit, the Stop continuation with H.stop_reason), and asserts
+    the binary's own debug log accepted each one: both contexts were parsed,
+    validated and injected, Stop's ``decision: block`` continued the turn (the
+    model was asked a second time), and the re-entry carried
+    ``stop_hook_active: true``. Settings hook entries are
+    ``{type: "command", command, timeout}``.
+
+    Hermetic: a throwaway HOME, a bogus API key, the API base on a loopback
+    stub (no Anthropic request, no account), non-essential traffic off.
+
+    History: until 2.1.283 this test grepped the zod schemas out of the
+    binary. From 2.1.346 the bundle ships as bytecode with an interned string
+    pool, so the schema source text is gone and the grep found nothing; the
+    hook contract itself had not changed. Running the binary is the check that
+    does not depend on how it is packaged."""
     b = _claude_binary()
     if b is None:
         pytest.skip("claude not on PATH")
+    import sys
+    home = tmp_path / "cc-home"
+    proj = tmp_path / "cc-proj"
+    (home / ".claude").mkdir(parents=True)
+    proj.mkdir()
+    log = tmp_path / "hook-inputs.jsonl"
+    outputs = {
+        "SessionStart": H._context("SessionStart", ["SIBYL-T44-START"]),
+        "UserPromptSubmit": H._context("UserPromptSubmit", ["SIBYL-T44-PROMPT"]),
+        "Stop": json.dumps({"decision": "block", "reason": H.stop_reason(1)}),
+    }
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import json, sys\n"
+        f"OUT = {outputs!r}\n"
+        f"LOG = {str(log)!r}\n"
+        "ev = sys.argv[1]\n"
+        "data = json.loads(sys.stdin.read() or '{}')\n"
+        "open(LOG, 'a').write(json.dumps({'event': ev, 'stop_hook_active': data.get('stop_hook_active')}) + '\\n')\n"
+        "if not (ev == 'Stop' and data.get('stop_hook_active')):\n"
+        "    sys.stdout.write(OUT[ev] + '\\n')\n",
+        encoding="utf-8")
+    cmd = f"{sys.executable} {script}"
+    (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {
+        ev: [{"hooks": [{"type": "command", "command": f"{cmd} {ev}", "timeout": 5}]}]
+        for ev in outputs}}), encoding="utf-8")
+    srv, seen = _stub_messages_api()
     try:
-        version = subprocess.run([str(b), "--version"], capture_output=True, text=True,
-                                 timeout=20).stdout.strip()
-    except Exception:
-        version = b.name
-    with open(b, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        checks = {
-            "decision enum": rb'decision:[A-Za-z_$]{1,4}\(\["approve","block"\]\)',
-            "reason string": rb'reason:[A-Za-z_$]{1,4}\(\)\.describe\("Explanation for the decision"\)',
-            "SessionStart additionalContext": rb'hookEventName:[A-Za-z_$]{1,4}\("SessionStart"\),additionalContext:',
-            "UserPromptSubmit additionalContext": rb'hookEventName:[A-Za-z_$]{1,4}\("UserPromptSubmit"\),additionalContext:',
-            "Stop input stop_hook_active": rb'hook_event_name:[A-Za-z_$]{1,4}\("Stop"\),stop_hook_active:',
-            "command hook timeout seconds": rb'timeout:[A-Za-z_$]{1,4}\(\)\.positive\(\)\.optional\(\)\.describe\("Timeout in seconds for this specific command"\)',
-        }
-        missing = [name for name, rx in checks.items() if not re.search(rx, mm)]
-    assert not missing, f"Claude Code {version}: hook contract changed, missing {missing}"
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
+               "TMPDIR": str(tmp_path), "ANTHROPIC_API_KEY": "sk-ant-test-not-a-key",
+               "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+               "DISABLE_TELEMETRY": "1", "DISABLE_AUTOUPDATER": "1",
+               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        run = subprocess.run([str(b), "-p", "hi", "--debug"], cwd=proj, env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    finally:
+        srv.shutdown()
+    version = (run.stdout or "").strip().splitlines()[-1:] or ["?"]
+    debug = "\n".join(p.read_text(errors="replace") for p in (home / ".claude" / "debug").glob("*.txt"))
+    inputs = [json.loads(ln) for ln in log.read_text().splitlines()] if log.exists() else []
+    events = [i["event"] for i in inputs]
+    assert run.returncode == 0, f"claude exited {run.returncode}: {run.stderr[-500:]}"
+    assert "SessionStart" in events and "UserPromptSubmit" in events, events
+    for ev in ("SessionStart", "UserPromptSubmit"):
+        assert re.search(rf"Hook {ev} \(.*\) provided additionalContext", debug), f"{ev} context not used"
+    # Three outputs (two contexts and the first Stop) are JSON and validated;
+    # the re-entry Stop prints nothing, as `sibyl hook stop` does.
+    assert debug.count("Successfully parsed and validated hook JSON output") >= 3
+    assert "unrecognized keys" not in debug and "is not valid JSON" not in debug
+    stops = [i for i in inputs if i["event"] == "Stop"]
+    assert len(stops) == 2, (stops, version)
+    assert stops[0]["stop_hook_active"] in (False, None) and stops[1]["stop_hook_active"] is True
+    assert seen["n"] >= 2, "Stop decision block did not continue the turn"
 
 
 # ----------------------------------------------------------------------

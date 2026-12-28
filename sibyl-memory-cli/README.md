@@ -10,7 +10,7 @@ Sibyl Memory runs on Linux, macOS (Apple Silicon and Intel), and Windows through
 
 This pulls in `sibyl-memory-client` (the local SDK) and `sibyl-memory-hermes` (the Hermes provider) automatically.
 
-**Upgrading.** The packages ship as one release train (client 0.10.0, mcp 0.4.2, hermes 0.6.1, cli 0.7.0), and each one requires the client of its own release. Upgrade them together, never one alone:
+**Upgrading.** The packages ship as one release train (client 0.11.0, mcp 0.5.0, hermes 0.6.2, cli 0.8.0, langgraph 0.3.1), and each one requires the client of its own release. Upgrade them together, never one alone:
 
 ```bash
 sibyl update --apply
@@ -55,7 +55,9 @@ sibyl debloat                 Measure the instruction files your agent loads eve
                               plan | apply [<file>] | auto <file> | manual <file> | undo [<file>].
 sibyl skills                  install | status | reset <SAVE.md|DEBLOAT.md> | uninstall (run it before pip uninstall).
 sibyl reminders               on | off | quiet (save and debloat reminders; quiet silences Pro reports).
-sibyl status                  Show local credentials, DB size, this computer's access, and the server's
+                              `sibyl reminders cap off` stops the daily cap-change notice on this
+                              computer (`cap on` restores it).
+sibyl status                  Show local credentials, memory used, this computer's access, and the server's
                               view of your tier.
 sibyl whoami                  One-line account summary (masked by default).
 sibyl devices                 List the devices (active tokens) bound to your account, with the
@@ -71,9 +73,10 @@ sibyl update --apply          Update the installed Sibyl packages in place (pip 
                               included; never installs one you do not have. This is the
                               canonical way to update the plugin, distinct from `sibyl upgrade` (which is
                               the tier/billing flow, not a package update).
-sibyl doctor                  End-to-end check: start the MCP server, list tools, save a marked test
-                              memory, recall it, delete it; checks each agent's wiring (--fix repairs
-                              stale paths).
+sibyl doctor                  End-to-end check: memory database integrity and last backup, start the
+                              MCP server, list tools, save a marked test memory, recall it, delete it;
+                              checks each agent's wiring (--fix repairs stale paths and rebuilds a
+                              damaged search index).
 sibyl health                  Run the SibylMemoryProvider self-check (schema version, DB path, tenant,
                               entitlement state, pinned key ids).
 sibyl logout                  Sign this computer out: revoke it on the server, remove credentials.json and
@@ -86,7 +89,50 @@ sibyl memory recall <cat> <name>
 sibyl memory adopt [--yes]    Move memory written on this computer before sign-in into your account
                               (local, one transaction, nothing deleted; asks first if the store has
                               held another account). `sibyl init` does this on the first sign-in.
+sibyl memory check            Check the memory database for damage (read-only): file size, stored
+                              content, last backup, verdict. --full also checks every search index;
+                              --rebuild-index rebuilds them from your stored memories.
+sibyl memory backup           Write a consistent, checked copy of the store (default
+                              <store dir>/backups, 0600 files in a 0700 folder; --out, --keep N).
+sibyl memory backups          List backups, newest first.
+sibyl memory restore <file>|--latest
+                              Restore a backup. A safety copy of the current store is made first.
+sibyl memory compact          Reclaim free space, rewrite the search indexes and truncate the
+                              write-ahead log: a deleted memory leaves no trace in the store's
+                              files. Exits 1 when another process held the store open.
+sibyl memory purge            Permanently delete forgotten (archived) memories to free space, then
+                              compact (`purge <category> <name>` for one memory; terminal only).
 ```
+
+The `sibyl memory check | backup | backups | restore | compact` commands need no account
+and no network, and work on a store that is too damaged to open normally.
+
+## Backup and restore
+
+```bash
+sibyl memory backup            # a checked copy in <store dir>/backups/store-<name>/ (--keep N, default 5)
+sibyl memory backups           # what is there
+sibyl memory check             # is the store damaged?
+sibyl memory check --rebuild-index   # a damaged search index, rebuilt from your memories
+sibyl memory restore --latest  # bring the newest backup back (a pre-restore safety copy is kept)
+```
+
+A damaged database stops writes with an error that names `sibyl memory check`, which tells a
+damaged search index from damaged data; the damaged file is always kept. The only automatic
+backup is one taken on the first open after the upgrade to client 0.11.0. `sibyl doctor` shows
+when the last one was made, and `sibyl doctor --fix` repairs a damaged search index.
+
+## Erasing memories for good
+
+`memory_forget` (and the SDK's `archive_entity`) archives: the text stays on disk so it can be
+recovered. To erase a memory for good, delete it, then run `sibyl memory compact`: it rewrites
+the search indexes from what remains, reclaims the freed pages and truncates the write-ahead log,
+so no byte of the deleted text is left in the store's files. It exits 1, with the next command
+to run, while another process holds the store open. Backups made earlier still contain the
+content, and copies you made yourself (cp, cloud sync, filesystem snapshots) are out of reach.
+
+Keys belong in a secret manager such as Doppler; memory stores key names only, never values. Memory is not a secret store. If a setting matters, record only that it exists (for example: "OPENAI_API_KEY is set in Doppler, project web, config dev"). If a credential does end up in memory, Sibyl Memory masks it every time memory is read, so it does not come back out. To erase it from disk, delete the memory (forgetting only archives it), then run `sibyl memory compact` in a terminal.
+`sibyl save --fact` stores a fact as given and builds its key from the masked text.
 
 ## Migrate (guided onboarding)
 
@@ -99,20 +145,23 @@ your existing files:
 
 1. **Back up first.** Every memory/agent file it finds (`CLAUDE.md`,
    `AGENTS.md`, `.codex/config.toml`, `.hermes/*`, and similar) is copied to a
-   timestamped backup folder and byte-verified before anything else happens.
+   timestamped, private backup folder (0700 folders, 0600 files; symlinks inside a
+   copied folder are not followed) and byte-verified before anything else happens.
 2. **Wire Sibyl** into every detected harness — Claude Code (via
    `claude mcp add --scope user`), Codex (via `~/.codex/config.toml`), Hermes.
 3. **Extract** — it prints a prompt you run in your own agent. The agent reads
-   only from the backup and writes structured memory through the `sibyl-memory`
-   tool. The extraction runs locally on your machine; Sibyl Labs never sees your
-   files or memory.
+   only the listed memory and instruction files in the backup (never the settings
+   files, which can hold credentials) and writes structured memory with
+   `memory_remember` (`sibyl_remember` in Hermes). The prompt tells it never to store
+   a credential. The extraction runs locally on your machine; Sibyl Labs never sees
+   your files or memory.
 4. **Verify** the new entries that landed in your local DB.
 5. **Optionally trim** the instruction files it found (`CLAUDE.md`, `AGENTS.md`,
    `.cursorrules`, ...), one question per file, only if you confirm and only because
    a verified backup of that file exists. Configuration files are never trimmed. Your
    full pre-migration files are always preserved.
 
-Flags: `--backup-dir PATH` (default: home), `--no-debloat` (skip the trim
+Flags: `--backup-dir PATH` (default: `~/.sibyl-memory/backups/migrate`), `--no-debloat` (skip the trim
 step), `--yes` (skip the initial confirm; the trim step still asks separately).
 
 > No warranty. Keep your backup until you've confirmed everything migrated.
@@ -158,7 +207,9 @@ you confirmed it.
 
 ## Upgrade
 
-Free is 5 MB of local memory. Pro removes the cap: $12/month or $108/year (plus applicable tax by card), bought at
+Free is 1.5 MB of stored memory content. Search indexes do not count toward it; deleting frees
+room, and forgotten (archived) memories count until you run `sibyl memory purge`. Until January 15, 2027, Free accounts that existed before this release are held to 5 MB of stored content.
+Pro removes the cap: $12/month or $108/year (plus applicable tax by card), bought at
 `sibyllabs.org/checkout` or through `sibyl upgrade`. Holding 100,000 $SIBYL staked also gives Pro.
 
 ```bash
@@ -189,7 +240,7 @@ L O C A L
   Issued           2026-05-16 18:12 UTC
   Platform         Linux (x86_64)
   DB path          ~/.sibyl-memory/memory.db
-  DB size          1,247,300 bytes (1.19 MB · 23.8% of free cap)
+  Memory used      412,300 bytes (0.39 MB · 26.2% of 1.5 MB free cap)
 
 A C C E S S
   Access           active · re-checks in 1h
@@ -198,7 +249,7 @@ A C C E S S
 S E R V E R
   Tier             Free
   Source           free
-  Cap bytes        5,242,880
+  Cap bytes        1,572,864
   Email            not confirmed · run sibyl email verify
   Dashboard        https://account.sibyllabs.org
 

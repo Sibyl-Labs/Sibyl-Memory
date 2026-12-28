@@ -66,6 +66,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Protocol
 
+from . import redact as _redact
 from .client import DEFAULT_TENANT
 from .exceptions import NotFoundError, ValidationError
 from .storage import Storage, _utc_now_iso, dumps, loads, new_id
@@ -541,7 +542,7 @@ class Learner:
         metadata_json = dumps(metadata)
         # T1-3 fix: gate the reference_documents insert through the cap
         # check. Free user at 1.9MB could previously accept skill proposals
-        # (often kilobytes of body) to keep writing past the 5 MB cap.
+        # (often kilobytes of body) to keep writing past the free cap.
         # When cap_gate is None (direct-Learner instantiation), no check.
         if self._cap_gate is not None:
             # CAP-7 (2026-06-25 pre-launch audit): the estimate omitted the
@@ -704,7 +705,10 @@ class Learner:
                 "journal backlog will drain across multiple runs.",
                 _MAX_EVENTS_PER_RUN,
             )
-        return [
+        # R1: everything the learner derives (candidates, snippets, the
+        # summarizer prompt sent to an LLM, proposal title, body and evidence)
+        # comes from masked events (Anvil N3).
+        return _redact.mask([
             {
                 "rowid": r["event_rowid"],
                 "id": r["id"],
@@ -715,7 +719,7 @@ class Learner:
                 "extra": loads(r["extra"]),
             }
             for r in rows
-        ]
+        ])
 
     def _pending_slugs(self) -> set[str]:
         with self._storage.connection() as conn:
@@ -1500,8 +1504,9 @@ def _build_summarization_prompt(
 
 
 def _row_to_proposal(row: Any) -> SkillProposal:
-    """Convert a sqlite3.Row into a SkillProposal dataclass."""
-    return SkillProposal(
+    """Convert a sqlite3.Row into a SkillProposal dataclass, masked (R1: a
+    proposal written before 0.11.0 can hold text from an unmasked journal)."""
+    return _redact.mask(SkillProposal(
         id=row["id"],
         tenant_id=row["tenant_id"],
         pattern_kind=row["pattern_kind"],
@@ -1516,4 +1521,4 @@ def _row_to_proposal(row: Any) -> SkillProposal:
         reviewed_at=row["reviewed_at"],
         review_note=row["review_note"],
         accepted_doc_key=row["accepted_doc_key"],
-    )
+    ))

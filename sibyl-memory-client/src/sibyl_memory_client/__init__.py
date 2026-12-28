@@ -49,8 +49,10 @@ from .exceptions import (
     EntitlementError,
     NotFoundError,
     SchemaError,
+    ShadowHealedError,
     SibylMemoryError,
     StorageError,
+    StoreCorruptError,
     TenantError,
     TierGateError,
     ValidationError,
@@ -66,6 +68,10 @@ from .learning import (
 )
 from .lint import Finding, LintReport, Linter
 from .storage import Storage
+from .backup import backup_store, check_store, list_backups, repair_indexes, restore_store
+# R1/R4 (0.11.0): credential masking. ``mask`` is the read-side choke point;
+# ``redact_text`` / ``redact_value`` are the exact pass the Hermes journal uses.
+from .redact import mask, redact_text, redact_value
 # The verdict contract (stage 3, 2026-08-31). THE canonical cause vocabulary for
 # the whole package family — mcp, hermes, cli and langgraph import these names
 # from here, and none of them declares a cause string of its own. Re-declaration
@@ -99,9 +105,17 @@ __all__ = [
     "state_ref",
     "Storage",
     "DEFAULT_TENANT",
+    # store maintenance (0.11.0)
+    "check_store",
+    "backup_store",
+    "list_backups",
+    "restore_store",
+    "repair_indexes",
     # exceptions
     "SibylMemoryError",
     "StorageError",
+    "StoreCorruptError",
+    "ShadowHealedError",
     "SchemaError",
     "TenantError",
     "NotFoundError",
@@ -139,6 +153,10 @@ __all__ = [
     "ZERO_CAUSES",
     "explain",
     "refine_zero",
+    # credential masking (0.11.0)
+    "mask",
+    "redact_text",
+    "redact_value",
     # meta
     "__version__",
 ]

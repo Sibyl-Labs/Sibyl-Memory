@@ -54,9 +54,9 @@ from . import tiers as _tiers
 SEVERITIES = ("critical", "warning", "info")
 # Free-tier soft cap. Tuned 2026-05-15 to land the power-user conversion event
 # in roughly 1-2 weeks of real use. Paid tiers remove the cap entirely.
-# Raised 2026-08-06 (operator directive) from 2 MiB → 5 MiB to compensate for the
+# History: raised 2026-08-06 (operator directive) from 2 MiB to compensate for the
 # v0.5.0 folded-trigram search shadow's added on-disk footprint.
-DEFAULT_SOFT_CAP_BYTES = _tiers.SOFT_CAPS[_tiers.FREE]  # 5 MB free-tier cap
+DEFAULT_SOFT_CAP_BYTES = _tiers.SOFT_CAPS[_tiers.FREE]  # the free-tier cap
 DEFAULT_STALE_DAYS = 90
 DEFAULT_FLAG_RECENCY_DAYS = 30
 EXPECTED_SCHEMA_VERSION = 2

@@ -5,14 +5,26 @@ channel (MCP ``notice``, a Claude Code hook's additionalContext, a Hermes log
 line or prefetch line, ``sibyl status``).
 
 Hard limits: one line; never a token; never file content (the only file
-data is a label and a token count); ``reminders: false`` silences everything;
-on Pro the reminders are replaced by one-line reports of what ran (``quiet``
-silences those too). The "on Pro" clause appears at most once per 7 days per
-tenant.
+data is a label and a token count); ``reminders: false`` silences everything
+except the cap-change notice, which has its own switch; on Pro the reminders
+are replaced by one-line reports of what ran (``quiet`` silences those too).
+The "on Pro" clause appears at most once per 7 days per tenant.
+
+The cap-change notice (cap cutover spec 13.4, operator ruling R5): while the
+Free cap grace window is open, an account the server keeps in the window and
+that holds more than the final cap gets one line a day per machine and tenant,
+across every harness. It ignores ``reminders: false`` and ``quiet`` and ends
+with how to stop it: ``sibyl reminders cap off`` sets ``"cap_notice": false``
+at the top level of ``lifecycle.json``; ``sibyl reminders cap on`` clears it.
 """
 from __future__ import annotations
 
 from typing import Any
+
+import math
+
+from .. import tiers as _tiers
+from ..tiers import cap_label, free_cap_label
 
 from . import state as _st
 from .state import tenant
@@ -25,6 +37,10 @@ DEBLOAT_REMINDER_INTERVAL = 7 * 86400
 PRO_LINE_INTERVAL = 7 * 86400
 UNSAVED_SESSION_WRITES = 5
 UNSAVED_SESSION_AGE = 24 * 3600
+
+
+CAP_CHANGE_INTERVAL = 24 * 3600
+CAP_NOTICE_STOP = "sibyl reminders cap off"
 
 
 def _n(v: Any) -> float | None:
@@ -254,7 +270,7 @@ def skills_line(names: list[str], total: int) -> str | None:
 TIER_UP_LINE = ("Sibyl Memory: this computer is now on Pro. Automatic save and debloat are on; "
                 "run sibyl status to see them.")
 TIER_DOWN_LINE = ("Sibyl Memory: this account is back on Free. Automatic save and debloat are off; "
-                  "the 5 MB cap applies to new writes; nothing was deleted.")
+                  f"the {free_cap_label()} cap applies to new writes; nothing was deleted.")
 
 
 def tier_change_line(st: dict[str, Any], tid: str, tier_class: str | None) -> str | None:
@@ -271,6 +287,92 @@ def tier_change_line(st: dict[str, Any], tid: str, tier_class: str | None) -> st
     return TIER_UP_LINE if tier_class == "paid" else TIER_DOWN_LINE
 
 
+def cap_notice_on(st: dict[str, Any]) -> bool:
+    """The daily cap-change notice is on unless ``"cap_notice": false``."""
+    return st.get("cap_notice") is not False
+
+
+def _mb1(n: float) -> str:
+    """Megabytes to two decimals: the account app's ``formatBytes`` (plan.ts),
+    so the plugin line and the app show the same figure for the same store."""
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+def _mb_up(n: float) -> str:
+    """Megabytes rounded UP to two decimals (the room to free is never
+    understated): the account app's ``freeAmount`` (cap-notice.ts), same
+    arithmetic, so the same overage reads the same in both ("0.51 MB")."""
+    return f"{math.ceil(max(0.0, n) / (1024 * 1024) * 100) / 100:.2f} MB"
+
+
+def _held_now(used_bytes: int) -> bool:
+    """Over the window ceiling (FREE_CAP_WINDOW_BYTES): writes are refused already, not only
+    from the effective date (a lapsed plan, or a store grown during an outage)."""
+    return used_bytes > max(_tiers.SOFT_CAPS[_tiers.FREE], _tiers.FREE_CAP_WINDOW_BYTES)
+
+
+def cap_change_text(used_bytes: int) -> str:
+    """The one daily line (spec 13.4). At most 240 characters with real figures;
+    always ends with the stop command. Above the window ceiling the writes are
+    held NOW, so the line says that instead of "after that" (fix round
+    2026-12-14)."""
+    over = used_bytes - _tiers.SOFT_CAPS[_tiers.FREE]
+    date = _tiers.free_cap_effective_date()
+    if _held_now(used_bytes):
+        window = cap_label(max(_tiers.SOFT_CAPS[_tiers.FREE], _tiers.FREE_CAP_WINDOW_BYTES))
+        return (f"Sibyl Memory: you hold {_mb1(used_bytes)}, over the {window} Free holds until "
+                f"{date}, so new writes are held now; from that date Free stores "
+                f"{free_cap_label()}. Free {_mb_up(over)} or upgrade. Nothing is deleted. "
+                f"Stop this notice: {CAP_NOTICE_STOP}")
+    return (f"Sibyl Memory: you hold {_mb1(used_bytes)}. From {date} "
+            f"Free stores up to {free_cap_label()}; after that, new writes are held until you free "
+            f"{_mb_up(over)} or upgrade. Nothing is deleted. Details: sibyl status. "
+            f"Stop this notice: {CAP_NOTICE_STOP}")
+
+
+def cap_change_status(used_bytes: int) -> str:
+    """The ``sibyl status`` "Cap change" value (unthrottled, ignores the opt-out)."""
+    over = used_bytes - _tiers.SOFT_CAPS[_tiers.FREE]
+    if _held_now(used_bytes):
+        window = cap_label(max(_tiers.SOFT_CAPS[_tiers.FREE], _tiers.FREE_CAP_WINDOW_BYTES))
+        return (f"writes held now (over {window}) \u00b7 {free_cap_label()} from "
+                f"{_tiers.free_cap_effective_date()} \u00b7 you hold {_mb1(used_bytes)} "
+                f"\u00b7 free {_mb_up(over)} or upgrade")
+    return (f"{free_cap_label()} from {_tiers.free_cap_effective_date()} \u00b7 you hold "
+            f"{_mb1(used_bytes)} \u00b7 free {_mb_up(over)} or upgrade")
+
+
+def cap_change_line(st: dict[str, Any], tid: str, now: float, *, used_bytes: int | None) -> str | None:
+    """The daily cap-change line, or None. ``used_bytes`` is what the cap gate
+    returned (``MemoryClient.cap_change_due``): None unless the account is in
+    the window on the server's word and over the final cap. Deliberately does
+    NOT call :func:`enabled` (R5: always warn); only ``cap_notice: false``
+    silences it. Shown at most once per 24 hours per tenant on this machine,
+    whichever harness asks first; records ``cap_change_shown_at``."""
+    if used_bytes is None or not cap_notice_on(st):
+        return None
+    if used_bytes <= _tiers.SOFT_CAPS[_tiers.FREE] or not _tiers.in_cap_window(now):
+        return None
+    t = tenant(st, tid)
+    last = _n(t.get("cap_change_shown_at"))
+    if last is not None and 0 <= now - last < CAP_CHANGE_INTERVAL:
+        return None
+    t["cap_change_shown_at"] = now
+    return cap_change_text(used_bytes)
+
+
+def cap_change_pending(st: dict[str, Any], tid: str, now: float) -> bool:
+    """Cheap pre-check before sizing the store (no write to ``st``): the notice
+    is on, the window is open and the line was not shown in the last 24 hours
+    for this tenant."""
+    if not cap_notice_on(st) or not _tiers.in_cap_window(now):
+        return False
+    tenants = st.get("tenants")
+    t = tenants.get(tid) if isinstance(tenants, dict) else None
+    last = _n(t.get("cap_change_shown_at")) if isinstance(t, dict) else None
+    return last is None or not (0 <= now - last < CAP_CHANGE_INTERVAL)
+
+
 def saved_report(entities: int | None = None, events: int | None = None) -> str:
     if entities is None and events is None:
         return "Sibyl Memory saved this session."
@@ -282,9 +384,10 @@ def saved_report(entities: int | None = None, events: int | None = None) -> str:
     return f"Sibyl Memory saved this session ({', '.join(parts)})."
 
 
-__all__ = ["DEBLOAT_REMINDER_INTERVAL", "FIRST_SAVE_WRITES", "PRO_LINE_INTERVAL", "SAVE_MIN_WRITES",
+__all__ = ["CAP_CHANGE_INTERVAL", "CAP_NOTICE_STOP", "DEBLOAT_REMINDER_INTERVAL", "FIRST_SAVE_WRITES", "PRO_LINE_INTERVAL", "SAVE_MIN_WRITES",
            "SAVE_REMINDER_INTERVAL", "SAVE_STALE_SECONDS", "SAVE_WRITES", "TIER_DOWN_LINE",
-           "TIER_UP_LINE", "autosave_due", "autosave_notice", "debloat_due_files",
+           "TIER_UP_LINE", "autosave_due", "autosave_notice", "cap_change_line", "cap_change_pending",
+           "cap_change_status", "cap_change_text", "cap_notice_on", "debloat_due_files",
            "debloat_reminder", "enabled", "pending_line", "reports_enabled", "save_due",
            "save_reminder", "saved_report", "skills_line", "tier_change_line",
            "unsaved_session_line"]

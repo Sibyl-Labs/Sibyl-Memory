@@ -45,6 +45,7 @@ from typing import Any
 
 from sibyl_memory_client import DEFAULT_TENANT, MemoryClient
 from sibyl_memory_client.exceptions import NotFoundError
+from sibyl_memory_client.redact import redact_value  # client >= 0.11.0 is the declared floor
 # THE canonical cause vocabulary (stage 3, 2026-08-31). Imported, never
 # re-declared in this package.
 from sibyl_memory_client.verdicts import SearchResults
@@ -227,22 +228,25 @@ class SibylMemoryProvider:
     ) -> str:
         """Persist a single turn (inputs + outputs) to the journal.
 
-        Returns the journal event id."""
-        return self._client.write_event(
-            evaluated=inputs,
-            acted=outputs,
-            ts=ts,
-        )
+        Returns the journal event id.
+
+        0.6.2: credential-looking values in the turn are always masked
+        (``[redacted:<kind>:<last4>]``) before the journal stores them. This
+        is the one write path that changes stored text: no model chose to
+        store it, it is every turn of the conversation."""
+        inputs, _ = redact_value(inputs)
+        outputs, _ = redact_value(outputs)
+        return self._client.write_event(evaluated=inputs, acted=outputs, ts=ts)
 
     def load_context(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """Return the most recent N turns from the journal."""
         return self._client.read_events(limit=limit)
 
     def clear_context(self) -> None:
-        """No-op for now: journal events are append-only by design.
+        """No-op: journal events are append-only by design.
 
-        If a caller genuinely wants to wipe the journal, they should drop
-        the database file. This method exists for Hermes contract
+        Credentials in a turn are masked before the turn is stored, and every
+        read masks again. This method exists for Hermes contract
         compatibility."""
         return None
 

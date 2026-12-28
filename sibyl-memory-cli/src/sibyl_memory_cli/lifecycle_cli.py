@@ -62,7 +62,41 @@ def _client(args: argparse.Namespace):
                                 session_token=creds.get("session_token"),
                                 tier=creds.get("tier", "free"), credentials_path=_cred(args))
     client.enable_lifecycle_counting(_home())   # `sibyl save --fact` counts like an agent write
+    _WRITE_CLIENTS.append(client)
     return client
+
+
+# Gated clients this process built (``_client``). After the command, a client
+# that wrote may carry the daily cap-change line (cap cutover 13.4) to stderr.
+_WRITE_CLIENTS: list[Any] = []
+
+
+def emit_cap_notice() -> None:
+    """After a CLI command that wrote memory: the daily cap-change line on
+    stderr, through the throttle every harness shares. Never raises."""
+    import sys as _sys
+    clients, _WRITE_CLIENTS[:] = list(_WRITE_CLIENTS), []
+    try:
+        import time as _time
+        from sibyl_memory_client.lifecycle import reminders as R
+        from sibyl_memory_client.lifecycle import state as ST
+        for c in clients:
+            if not int(getattr(c, "_lifecycle_writes", 0) or 0):
+                continue
+            now = _time.time()
+            store = ST.LifecycleState(_home())
+            tid = c.get_tenant()
+            if not R.cap_change_pending(store.load(), tid, now):
+                return
+            used = c.cap_change_due(now)
+            if used is None:
+                continue
+            line = store.update(lambda st: R.cap_change_line(st, tid, now, used_bytes=used))
+            if line:
+                print(line, file=_sys.stderr)
+            return
+    except Exception:
+        return
 
 
 def _pro(args: argparse.Namespace) -> tuple[bool, str]:
@@ -112,9 +146,44 @@ def _fmt_ts(ts: Any) -> str:
     return utc_minute(ts) or "never"
 
 
-def _slug(text: str) -> str:
+def _legacy_slug(text: str) -> str:
+    """The cli <= 0.7.0 `sibyl save --fact` key. Two facts sharing their first
+    60 characters, or their only ASCII word, got the same key and the second
+    silently replaced the first (W10, panel review 2026-12-07). Kept only to
+    recognize facts saved under it, so re-saving one does not duplicate it."""
     s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60].strip("-")
-    return s or ("fact-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:8])
+    return s or ("fact-" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:8])
+
+
+def _fact_key(text: str) -> str:
+    """`<slug48>-<sha256[:10]>`: readable, and the same text always gives the
+    same key (idempotent across processes) while different text gives a
+    different one. R11: the slug is built from the MASKED text, so a key never
+    embeds a credential; the hash stays over the raw text."""
+    from sibyl_memory_client.redact import mask_text
+    base = re.sub(r"[^a-z0-9]+", "-", mask_text(text)[0].lower()).strip("-")[:48].strip("-")
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+    return f"{base or 'fact'}-{digest}"
+
+
+_SECRET_NOTE = ("This looks like it contains a credential. It was saved, but it is masked "
+                "whenever memory is read. Keep keys in a secret manager (for example Doppler) "
+                "and save only the key's name.")
+
+
+_MISSING = object()
+
+
+def _stored_fact(client, key: str) -> Any:
+    """The `value` of fact/<key>, or ``_MISSING`` when no entity has that key
+    (a forgotten fact lives in archived_entities and frees its key)."""
+    from sibyl_memory_client.exceptions import NotFoundError
+    try:
+        ent = client.get_entity("fact", key)
+    except NotFoundError:
+        return _MISSING
+    body = ent.get("body")
+    return body.get("value") if isinstance(body, dict) else body
 
 
 # ----------------------------------------------------------------------
@@ -156,31 +225,69 @@ def cmd_save(args: argparse.Namespace) -> int:
             print(a.warn_line("Nothing to save: the fact is empty."))
             _h.handoff('sibyl save --fact "<fact>"', human="the fact to save")
             return 1
-        slug = _slug(text)
+        from sibyl_memory_client.redact import mask, mask_text
+        key = _fact_key(text)
         if getattr(args, "preview", False):
-            print(a.dim(f"would write fact/{slug}  (nothing written)"))
+            print(a.dim(f"would write fact/{key}  (nothing written)"))
             _h.handoff("done")
             return 0
         from sibyl_memory_client import EntitlementError
-        from sibyl_memory_client.exceptions import CapExceededError
+        from sibyl_memory_client.exceptions import CapExceededError, SibylMemoryError
         try:
             c = _client(args)
-            c.set_entity("fact", slug, {"value": text,
-                                        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            # R11: reads come back masked, so a stored fact is compared in the
+            # form a read returns. The value is stored as given (R3).
+            same = mask({"value": text})["value"]
+            # A fact saved by cli <= 0.7.0 under its old key: recognized, not
+            # duplicated. That key can embed a lowercased credential: printed masked.
+            legacy = _legacy_slug(text)
+            if _stored_fact(c, legacy) == same:
+                shown = mask_text(legacy)[0]
+                print(a.success_line(f"Already saved as fact/{shown}."))
+                print(a.dim(f"  recall it with: sibyl memory recall fact {shown}"))
+                _h.handoff("done")
+                return 0
+            existing = _stored_fact(c, key)
+            if existing == same:
+                print(a.success_line(f"Already saved as fact/{key}."))
+                print(a.dim(f"  recall it with: sibyl memory recall fact {key}"))
+                _h.handoff("done")
+                return 0
+            if existing is not _MISSING:
+                # Same key, different text (a hash collision): never overwrite.
+                print(a.warn_line(f"A different fact is already stored under fact/{key}. "
+                                  "Nothing was written."))
+                print(a.dim(f"  see it with: sibyl memory recall fact {key}"))
+                _h.handoff(f"sibyl memory recall fact {key}",
+                           human="whether to keep the stored fact or reword the new one and save it again")
+                return 1
+            c.set_entity("fact", key, {"value": text,
+                                       "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         except CapExceededError as e:
             # Finding 5.3.2 (handoff spec 2026-10-03): the free cap used to
             # escape as a traceback. Its first line, then the handoff.
-            print(a.warn_line(str(e).splitlines()[0] if str(e) else "The free 5 MB memory cap is full."))
+            print(a.warn_line(str(e).splitlines()[0] if str(e) else "The free memory cap is full."))
             print(a.dim("  Nothing was written."))
             _h.handoff("done", later=("sibyl upgrade",))
             return 1
         except EntitlementError as e:
             print(a.warn_line(str(e).splitlines()[0]))
             print(a.dim("  Sign in first: sibyl init. Nothing was written."))
-            _entitlement_handoff(e, later=(f"sibyl save --fact {shlex.quote(text)}",))
+            # never echo a credential into a command line
+            retry = (f"sibyl save --fact {shlex.quote(text)}" if mask_text(text)[0] == text
+                     else "sibyl save")
+            _entitlement_handoff(e, later=(retry,))
             return 1
-        print(a.success_line(f"Saved fact/{slug}."))
-        print(a.dim(f"  recall it with: sibyl memory recall fact {slug}"))
+        except (SibylMemoryError, ValueError, UnicodeError) as e:
+            first = str(e).splitlines()[0] if str(e) else type(e).__name__
+            print(a.warn_line(mask_text(first)[0]))
+            print(a.dim("  Nothing was written."))
+            _h.handoff('sibyl save --fact "<fact>"', human="the fact to save, reworded")
+            return 1
+        print(a.success_line(f"Saved fact/{key}."))
+        if mask_text(text)[0] != text:
+            print(a.dim(f"  {_SECRET_NOTE}"))
+        print(a.dim(f"  recall it with: sibyl memory recall fact {key}"))
         _h.handoff("done")
         return 0
     if getattr(args, "capsule", False):
@@ -997,7 +1104,7 @@ def _cap_label(cap: Any) -> str:
     if cap is None:
         return "none"
     if isinstance(cap, int) and not isinstance(cap, bool):
-        return f"{cap / (1024 * 1024):.0f} MB"
+        return f"{cap / (1024 * 1024):g} MB"
     return "?"
 
 
@@ -1115,11 +1222,30 @@ def cmd_refresh(args: argparse.Namespace) -> int:
 # sibyl reminders
 # ----------------------------------------------------------------------
 
+CAP_NOTICE_OFF = ("Cap-change notice is off on this computer. sibyl status still shows it. "
+                  "Turn it back on: sibyl reminders cap on")
+CAP_NOTICE_ON = "Cap-change notice is on."
+
+
 def cmd_reminders(args: argparse.Namespace) -> int:
     from sibyl_memory_client.lifecycle import state as ST
     op = getattr(args, "state", None) or "status"
     store = ST.LifecycleState(_home())
     print()
+    if op == "cap":
+        # The daily cap-change notice (cap cutover 13.4, R5): its own switch,
+        # per computer, reversible. Never touches the save/debloat reminders.
+        val = getattr(args, "value", None)
+        if val in ("on", "off"):
+            def _cap(st: dict[str, Any]) -> None:
+                st["cap_notice"] = val == "on"
+            store.update(_cap)
+            print(CAP_NOTICE_ON if val == "on" else CAP_NOTICE_OFF)
+        else:
+            on = store.load().get("cap_notice") is not False
+            print(a.kv("cap-change notice", "on" if on else "off"))
+        _h.handoff("done")
+        return 0
     if op in ("on", "off", "quiet"):
         def _set(st: dict[str, Any]) -> None:
             if op == "on":
@@ -1132,6 +1258,7 @@ def cmd_reminders(args: argparse.Namespace) -> int:
     st = store.load()
     val = "off" if not st.get("reminders", True) else ("quiet (Pro reports silenced)" if st.get("quiet") else "on")
     print(a.kv("reminders", val))
+    print(a.kv("cap-change notice", "off" if st.get("cap_notice") is False else "on"))
     _h.handoff("done")
     return 0
 

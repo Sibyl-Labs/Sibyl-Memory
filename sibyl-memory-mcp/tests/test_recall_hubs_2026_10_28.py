@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,7 @@ def wired(monkeypatch):
     for doc in ("d1", "d2", "d3"):
         c.link(entity_ref("customer", "Acme"), entity_ref("email", doc), "source_of",
                metadata={"title": f"{doc} subject", "date": "2026-02-01"})
+        time.sleep(0.002)   # siblings come back by created_at (ms), then a random id
     c.link(entity_ref("ticket", "T-1"), entity_ref("email", "d1"), "source_of")
     monkeypatch.setattr(server, "_open_client", lambda: c)
     return server.build_server(), c

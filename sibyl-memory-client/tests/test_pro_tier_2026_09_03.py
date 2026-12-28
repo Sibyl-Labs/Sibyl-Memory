@@ -43,7 +43,7 @@ def test_free_tier_still_capped():
     # The consolidation must not loosen the free tier.
     assert "free" not in PAID_TIERS
     assert "free" not in MemoryClient._PAID_ONLY_TIERS
-    assert TIER_SOFT_CAPS["free"] == 5 * 1024 * 1024
+    assert TIER_SOFT_CAPS["free"] == 1_572_864
 
 
 def test_paid_sets_agree_everywhere():

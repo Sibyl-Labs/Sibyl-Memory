@@ -127,8 +127,9 @@ def read_relevant(db_path: Path | str, tid: str, now: float, *, anchor: float | 
             con.close()
     except sqlite3.Error:
         return [], 0
-    names = [r["proposed_slug"] for r in rows
-             if is_relevant(dict(r), now, anchor=anchor, muted=muted)]
+    from .. import redact as _redact
+    names = _redact.mask([r["proposed_slug"] for r in rows
+                          if is_relevant(dict(r), now, anchor=anchor, muted=muted)])
     return names[:NAMED_MAX], len(names)
 
 

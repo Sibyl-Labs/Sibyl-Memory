@@ -3,7 +3,9 @@ the Hermes adapter). At most ONE line per call; the caller attaches it only to
 a SUCCESSFUL result and only when the account gate had nothing to say (account
 notices take precedence).
 
-Order after the account notice (R1, plan 3.2): the tier-change line, then on
+Order after the account notice (R1, plan 3.2): the daily cap-change line
+(cap cutover 13.4; it ignores ``reminders: false`` and ``quiet``, only
+``cap_notice: false`` stops it), the tier-change line, then on
 Pro the automatic-save request (``autosave_due``: every interval of ACTIVE
 time, first at 5 writes or a compaction, capped per session and per day), the
 process-start trim report, the unsaved-last-session line, then the skill
@@ -186,10 +188,14 @@ class ProcessNotices:
         now = time.time() if now is None else now
         store = LifecycleState(home_p)
         snapshot = store.load()
+        tid = client.get_tenant()
+        # R5: always warn. Checked before the reminders switch on purpose.
+        line = self._cap_change_line(client, store, snapshot, tid, now)
+        if line:
+            return line
         if not R.enabled(snapshot):
             return None
         pro, tier = automation_allowed(client)
-        tid = client.get_tenant()
         if not self._tier_checked:
             tier_class = "paid" if pro else ("free" if tier == "free" else None)
             if tier_class is not None:
@@ -238,6 +244,19 @@ class ProcessNotices:
                 if line:
                     return line
         return None
+
+    @staticmethod
+    def _cap_change_line(client: Any, store: LifecycleState, snapshot: dict[str, Any], tid: str,
+                         now: float) -> str | None:
+        """The daily cap-change line (shared 24 h throttle across harnesses), or
+        None. The store is sized only when the line could be due."""
+        if not R.cap_change_pending(snapshot, tid, now):
+            return None
+        fn = getattr(client, "cap_change_due", None)
+        used = fn(now) if callable(fn) else None
+        if used is None:
+            return None
+        return store.update(lambda st: R.cap_change_line(st, tid, now, used_bytes=used))
 
     def _autosave_line(self, client: Any, store: LifecycleState, snapshot: dict[str, Any], tid: str,
                        home_p: Path, now: float) -> str | None:

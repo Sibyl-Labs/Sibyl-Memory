@@ -39,6 +39,10 @@ Thumbs.db
 
 # Local databases / state
 *.db
+# The client upgrade tests open this synthetic 0.9.0 store (CI needs it).
+!sibyl-memory-client/tests/fixtures/store_v5_0_9_0.db
+# ... and this one, written by live client 0.10.0 (backup, restore and pre-upgrade tests).
+!sibyl-memory-client/tests/fixtures/store_v6_0_10_0.db
 *.sqlite
 *.sqlite3
 ~/.sibyl-memory/

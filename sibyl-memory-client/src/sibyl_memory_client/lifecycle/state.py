@@ -9,11 +9,11 @@ timing only.
 
 Shape::
 
-    {"v": 1, "reminders": true, "quiet": false,
+    {"v": 1, "reminders": true, "quiet": false, "cap_notice": true,
      "tenants": {"<tenant>": {"writes_total", "writes_since_save", "since_save_started_at",
                               "last_write_at", "last_save_at", "last_save_reminder_at",
                               "last_debloat_reminder_at": {"<file>": ts}, "pro_line_shown_at",
-                              "pending_curation"}},
+                              "pending_curation", "cap_change_shown_at"}},
      "sessions": {"<sha256(session id)[:16]>": {"tenant", "harness", "started_at",
                   "writes_at_start", "nudged", "saved", "ended_at", "capsule_written",
                   "reported", "active_seconds", "last_event_at", "active_at_save",
@@ -133,7 +133,7 @@ def default_skills() -> dict[str, Any]:
 
 
 def default_state() -> dict[str, Any]:
-    return {"v": 1, "reminders": True, "quiet": False, "tenants": {}, "sessions": {},
+    return {"v": 1, "reminders": True, "quiet": False, "cap_notice": True, "tenants": {}, "sessions": {},
             "debloat": {}, "autosave": default_autosave(), "skills": default_skills()}
 
 
@@ -142,7 +142,7 @@ def default_tenant() -> dict[str, Any]:
             "last_write_at": None, "last_save_at": None, "last_save_reminder_at": None,
             "last_debloat_reminder_at": {}, "pro_line_shown_at": None,
             "pending_curation": 0, "nudges_day": None, "nudges_today": 0,
-            "last_nudge_at": None, "tier_seen": None}
+            "last_nudge_at": None, "tier_seen": None, "cap_change_shown_at": None}
 
 
 def _clean_autosave(raw: Any) -> dict[str, Any]:
@@ -183,6 +183,8 @@ def _clean(raw: Any) -> dict[str, Any]:
         return st
     st["reminders"] = raw.get("reminders") is not False
     st["quiet"] = raw.get("quiet") is True
+    # The daily cap-change notice (cap cutover 13.4): its own switch, on unless false.
+    st["cap_notice"] = raw.get("cap_notice") is not False
     tenants = raw.get("tenants")
     if isinstance(tenants, dict):
         for tid, t in list(tenants.items())[:20]:
@@ -192,7 +194,7 @@ def _clean(raw: Any) -> dict[str, Any]:
             for k in ("writes_total", "writes_since_save", "pending_curation"):
                 ct[k] = _int(t.get(k))
             for k in ("since_save_started_at", "last_write_at", "last_save_at",
-                      "last_save_reminder_at", "pro_line_shown_at"):
+                      "last_save_reminder_at", "pro_line_shown_at", "cap_change_shown_at"):
                 ct[k] = _num(t.get(k))
             ct["nudges_today"] = _int(t.get("nudges_today"))
             ct["nudges_day"] = str(t["nudges_day"])[:10] if isinstance(t.get("nudges_day"), str) else None

@@ -29,7 +29,7 @@ tools declare _meta["anthropic/maxResultSizeChars"] = 200,000, else 45,000
   - memory_neighbors       walk a node's edges (direction / relation / tier filters, paginated)
 
 All operations run against the local SQLite at ~/.sibyl-memory/memory.db.
-The cap gate (free-tier 5 MB hard cap, paid-tier uncapped) is enforced
+The cap gate (free-tier content cap, paid-tier uncapped) is enforced
 automatically by the underlying sibyl-memory-client SDK: the MCP server
 just surfaces the typed errors back to the caller.
 
@@ -100,12 +100,15 @@ from mcp.server.fastmcp.exceptions import ToolError
 from sibyl_memory_client import DEFAULT_TENANT, MemoryClient
 from sibyl_memory_client import output_budget as _output_budget
 from sibyl_memory_client import _flags
+from sibyl_memory_client.tiers import free_cap_label
 from sibyl_memory_client.exceptions import (
     ACCOUNT_URL,
     CapExceededError,
     EntitlementError,
     NotFoundError,
+    ShadowHealedError,
     StorageError,
+    StoreCorruptError,
     TierGateError,
     TierVerificationError,
     ValidationError,
@@ -349,11 +352,13 @@ def _err(e: Exception) -> NoReturn:
     # every existing key); NOT_FOUND / VALIDATION_ERROR / ERROR do not (M5).
     if isinstance(e, CapExceededError):
         payload["code"] = "CAP_EXCEEDED"
-        payload["recovery"] = "Run `sibyl upgrade` to lift the 5 MB free-tier cap."
+        payload["recovery"] = (f"Run `sibyl upgrade` to lift the {free_cap_label()} free-tier "
+                               "cap. Deleting frees room. Forgotten memories still count until the "
+                               "user runs `sibyl memory purge` in a terminal; this server cannot purge.")
         payload["upgrade_url"] = getattr(e, "upgrade_url", "https://sibyllabs.org/plugin/upgrade")
         payload["next"], payload["human_action"] = _handoff_of(
-            e, "sibyl upgrade", "the free 5 MB memory cap is full; Pro is a purchase, so it is your "
-                                "call; nothing was deleted")
+            e, "sibyl upgrade", f"the free {free_cap_label()} memory cap is full; Pro is a purchase, "
+                                "so it is your call; nothing was deleted")
     elif isinstance(e, TierGateError):
         payload["code"] = "TIER_GATED"
         payload["recovery"] = "This feature requires a paid tier. Run `sibyl upgrade`."
@@ -364,6 +369,20 @@ def _err(e: Exception) -> NoReturn:
         payload["recovery"] = "The server couldn't verify your tier. Check connectivity and try again."
         payload["next"], payload["human_action"] = _handoff_of(
             e, "retry", "connect this computer to the internet once")
+    elif isinstance(e, StoreCorruptError):
+        # W7: a damaged database file. `sibyl memory check` tells a damaged
+        # search index (rebuildable) from damaged data (restore).
+        payload["code"] = "STORE_DAMAGED"
+        payload["recovery"] = getattr(e, "recovery", None) or "Run `sibyl memory check`."
+        payload["next"], payload["human_action"] = _handoff_of(
+            e, "sibyl memory check",
+            "the memory database file is damaged; run `sibyl memory check` in a terminal, "
+            "it says what to do next")
+    elif isinstance(e, ShadowHealedError):
+        # W6: the client retries once after a search-index rebuild; this only
+        # reaches the agent if the retry also failed that way.
+        payload["code"] = "RETRY"
+        payload["recovery"] = "The search index was rebuilt; retry the call once."
     elif isinstance(e, NotFoundError):
         payload["code"] = "NOT_FOUND"
     elif isinstance(e, ValidationError):
@@ -375,14 +394,29 @@ def _err(e: Exception) -> NoReturn:
     raise ToolError(json.dumps(payload, ensure_ascii=False))
 
 
+_SECRET_NOTE = ("This looks like it contains a credential. It was stored, but it is masked "
+                "whenever memory is read. Keep keys in a secret manager (for example Doppler) "
+                "and store only the key's name.")
+
+
+def _with_secret_note(result: dict[str, Any], *values: Any) -> dict[str, Any]:
+    """R14: when a written name, key or body looks like a credential, add a
+    note the agent relays. Never includes the value."""
+    from sibyl_memory_client.redact import mask_counts
+    if any(mask_counts(v)[1] for v in values if v is not None):
+        result["note"] = _SECRET_NOTE
+    return result
+
+
 def _with_notice(client: Any, result: dict[str, Any]) -> dict[str, Any]:
     """Attach the account notice (offline grace, email nag) to a SUCCESSFUL
     result, at most once per process per 24 h per text (the client throttles).
     Never on errors; never a token.
 
     0.3.0 save/debloat build (spec 4.2): when the account has nothing to say,
-    the lifecycle may add ONE line instead (the Pro process-start report, the
-    unsaved-last-session line, a free save-due or debloat-due reminder). Account
+    the lifecycle may add ONE line instead (the daily cap-change line during the
+    free-cap grace window, the Pro process-start report, the unsaved-last-session
+    line, a free save-due or debloat-due reminder). Account
     notices always take precedence; never two notices in one result."""
     try:
         notice = client.entitlement_notice()
@@ -1154,7 +1188,9 @@ def build_server() -> FastMCP:
 
         Use for facts, project state, person profiles, anything the agent
         should remember across sessions. Idempotent on (category, name) -
-        a second call with the same key updates the entry.
+        a second call with the same key updates the entry. Never store
+        credential values: keys belong in a secret manager such as Doppler;
+        store the key's name and where it lives.
 
         WHICH TIER. An entity is a thing you will NAME again (a person,
         company, project, product, ticket, place, decision). Its body is a
@@ -1200,7 +1236,7 @@ def build_server() -> FastMCP:
             inherited = res.get("inherited_links") if isinstance(res, dict) else None
             if inherited:
                 out["inherited_links"] = int(inherited)
-            return _with_notice(client, out)
+            return _with_notice(client, _with_secret_note(out, category, name, body, links))
         except Exception as e:
             return _err(e)
 
@@ -1552,7 +1588,7 @@ def build_server() -> FastMCP:
         try:
             client = _open_client()
             client.set_state(key, _coerce_body(body))
-            return _with_notice(client, {"ok": True, "key": key})
+            return _with_notice(client, _with_secret_note({"ok": True, "key": key}, key, body))
         except Exception as e:
             return _err(e)
 
@@ -1626,7 +1662,8 @@ def build_server() -> FastMCP:
                 if name is not None:
                     extra["name"] = name
             event_id = client.write_event(acted=acted, extra=extra)
-            return _with_notice(client, {"ok": True, "event_id": event_id, "kind": kind})
+            return _with_notice(client, _with_secret_note(
+                {"ok": True, "event_id": event_id, "kind": kind}, acted, extra))
         except Exception as e:
             return _err(e)
 
@@ -1666,8 +1703,9 @@ def build_server() -> FastMCP:
             client = _open_client()
             res = client.link(_coerce_node(from_node), _coerce_node(to_node), relation,
                               metadata=metadata)
-            return _with_notice(client, {"ok": True, "id": res["id"], "created": res["created"],
-                                         "changed": bool(res.get("changed", False))})
+            return _with_notice(client, _with_secret_note(
+                {"ok": True, "id": res["id"], "created": res["created"],
+                 "changed": bool(res.get("changed", False))}, from_node, to_node, relation, metadata))
         except Exception as e:
             return _err(e)
 
@@ -1833,7 +1871,7 @@ def _install_reference_tools(mcp: FastMCP) -> None:
             out: dict[str, Any] = {"ok": True, "key": key, "chars": chars}
             if links and isinstance(wrote, dict) and wrote.get("links") is not None:
                 out["links"] = wrote["links"]     # {created, updated, unchanged}
-            return _with_notice(client, out)
+            return _with_notice(client, _with_secret_note(out, key, body, metadata, links))
         except Exception as e:
             return _err(e)
 

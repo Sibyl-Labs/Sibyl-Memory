@@ -128,8 +128,13 @@ def test_hardening3_symlinked_cache_refused_on_load_and_store(tmp_path: Path) ->
 # C1 · Hardening #4a — a pre-existing loose cache dir is tightened to 0o700
 # ======================================================================
 
-def test_hardening4a_cache_dir_tightened_to_700(tmp_path: Path) -> None:
-    d = tmp_path / "loose-cache-dir"
+def test_hardening4a_cache_dir_tightened_to_700(tmp_path: Path, monkeypatch) -> None:
+    # W11 (2026-12-07): only the plugin home (or a directory the call creates)
+    # is tightened; a user's own directory keeps its mode.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    d = home / ".sibyl-memory"
     d.mkdir()
     os.chmod(d, 0o755)  # loose despite mkdir(mode=)
     assert oct(d.stat().st_mode)[-3:] == "755"
@@ -150,7 +155,9 @@ def test_hardening13_absolute_total_passed_not_swapped(tmp_path: Path) -> None:
 
     def server(url, payload, timeout=4.0):
         sizes_seen.append(payload["current_size_bytes"])
-        return {"ok": True, "tier": "free", "cap_bytes": None}
+        # A paid answer: since R9 (2026-12-08) a free answer over this
+        # client's cap is denied locally even when the server says ok.
+        return {"ok": True, "tier": "pro", "cap_bytes": None}
 
     sentinel = lambda: 999_999  # must never be called on the absolute-total path
     gate = CapGate(
@@ -340,8 +347,13 @@ def test_real3_crashed_migration_rebuilds_fts_on_open(tmp_path: Path) -> None:
 # C2 · Hardening #4b — a pre-existing loose storage dir is tightened to 0o700
 # ======================================================================
 
-def test_hardening4b_storage_dir_tightened_to_700(tmp_path: Path) -> None:
-    d = tmp_path / "loose-store-dir"
+def test_hardening4b_storage_dir_tightened_to_700(tmp_path: Path, monkeypatch) -> None:
+    # W11 (2026-12-07): the tightening now applies to the plugin home (and to
+    # directories the open creates), never to a user's own directory.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    d = home / ".sibyl-memory"
     d.mkdir()
     os.chmod(d, 0o755)
     assert oct(d.stat().st_mode)[-3:] == "755"

@@ -7,7 +7,9 @@ never content) to ~/.sibyl-memory/lifecycle.log. A failure never blocks a
 session: it degrades to printing nothing.
 
 Output contract, verified against Claude Code 2.1.283's hook schemas (the
-binary's zod definitions; see the release notes):
+binary's zod definitions) and, from 2.1.346 (bytecode build, no schema source
+text), by running the installed binary against these exact outputs (cli test
+44; see the release notes):
 
 * SessionStart / UserPromptSubmit add context with
   ``{"hookSpecificOutput": {"hookEventName": "<event>", "additionalContext": "<text>"}}``;
@@ -16,7 +18,9 @@ binary's zod definitions; see the release notes):
   ``stop_hook_active: true`` and gets nothing.
 
 Free tier: reminders only (the debloat FYI and the unsaved-last-session line
-at start, the save-due line on a prompt). Pro (a verified fresh/stale
+at start, the save-due line on a prompt), plus, while the Free cap grace window
+is open, the daily cap-change line at start (cap cutover 13.4: it ignores
+``reminders: false``; ``sibyl reminders cap off`` stops it). Pro (a verified fresh/stale
 entitlement whose tier is paid, never a file hint): the start runs the debloat
 plan under the person's policy and reports one line, and names up to three
 relevant skill proposals (read-only, at most once a day); Stop asks the model
@@ -193,6 +197,24 @@ def _pro_client(db: Path, cred: Path, creds: dict[str, Any], tenant: str):
     return client
 
 
+def _cap_change_used(db: Path, creds: dict[str, Any], st: dict[str, Any], tenant: str,
+                     now: float) -> int | None:
+    """Stored bytes when the daily cap-change line is due for this free
+    account, else None. Local only (the tier cache beside the store and the
+    store's content counter); sized only when the line could be shown."""
+    try:
+        from sibyl_memory_client.lifecycle import reminders as R
+        if not R.cap_change_pending(st, tenant, now) or not db.exists():
+            return None
+        from sibyl_memory_client._capcheck import CapGate, TierCache, aggregate_db_size
+        gate = CapGate(account_id=creds.get("account_id"), session_token=None,
+                       db_size_fn=lambda: aggregate_db_size(db),
+                       cache=TierCache(db.parent / "tier_cache.json"))
+        return gate.cap_change_due(now)
+    except Exception:
+        return None
+
+
 def _local_write_ok(client: Any, delta: int = 0) -> bool:
     gate = getattr(client, "_cap_gate", None)
     try:
@@ -313,12 +335,16 @@ def _run(event: str, stdin_text: str, home: Path, cred: Path, db: Path, now: flo
 
     if event == "session-start":
         tier_class = "paid" if pro else ("free" if why == "free" else None)
+        used = None if pro else _cap_change_used(db, creds, store.load(), tenant, now)
 
         def _start(st: dict[str, Any]) -> list[str]:
             ST.observe_marker(st, tenant, marker)
             s = _session(st)
             ST.add_active(s, now, kind="start")
             out = []
+            line = R.cap_change_line(st, tenant, now, used_bytes=used)
+            if line:
+                out.append(line)
             line = R.tier_change_line(st, tenant, tier_class)
             if line:
                 out.append(line)

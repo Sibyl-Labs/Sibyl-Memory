@@ -141,9 +141,9 @@ def test_trigger_and_backfill_render_identically_to_normalize_py(tmp_path):
             assert _shadow_txt(conn, tier, k2) == expected, tier
 
         # backfill side: same expressions, so the same bytes
-        conn.execute(f"DELETE FROM {SHADOW_TABLE}")
-        for stmt in shadow.backfill_sqls():
-            conn.execute(stmt)
+        # (v7, 2026-12-07: the backfill re-keys search_shadow_map and runs the
+        # FTS5 'rebuild' over the content view; rebuild_shadow does both.)
+        shadow.rebuild_shadow(conn)
         for (tier, k2), expected in want.items():
             assert _shadow_txt(conn, tier, k2) == expected, f"backfill {tier}"
 

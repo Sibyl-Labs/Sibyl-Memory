@@ -453,13 +453,19 @@ def _sibling_ends_with(prev: bytes, name: str, history: bytes) -> bool:
     return re.search(pat, head) is not None
 
 
+def _as_read(client: Any, text: str) -> str:
+    """``text`` as a read through ``client`` returns it (masked, R1)."""
+    from ..redact import mask
+    return mask(text) if getattr(client, "mask_reads", True) else text
+
+
 def _unique_key(client: Any, base: str, history: str) -> tuple[str, bool]:
     for i in range(1, 51):
         key = base if i == 1 else f"{base}-{i}"
         ref = client.get_reference(key)
         if ref is None:
             return key, False
-        if ref.get("body") == history:
+        if ref.get("body") == _as_read(client, history):
             return key, True
     raise RuntimeError("no free reference key")
 
@@ -573,7 +579,7 @@ def _apply_checked(c: Candidate, res: ApplyResult, *, home_p: Path, cwd_p: Path,
         except Exception as e:
             res.reason = f"not applied: memory write failed ({type(e).__name__}); file untouched"
             return res
-        if back is None or back.get("body") != pl.history:
+        if back is None or back.get("body") != _as_read(client, pl.history):
             res.reason = "not applied: the memory copy did not verify; file untouched"
             return res
         res.key = key

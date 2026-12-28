@@ -113,7 +113,7 @@ def test_c12_computer_limit_read_only_hands_off_to_devices(tmp_path: Path, test_
 
 @pytest.mark.parametrize("exc,nxt,human", [
     (CapExceededError("m", current_size=6, cap=5), "sibyl upgrade",
-     "the free 5 MB memory cap is full; Pro is a purchase"),
+     "the free 1.5 MB memory cap is full; Pro is a purchase"),
     (TierGateError("m", feature="learner"), "sibyl upgrade", "this feature is on Pro"),
     (TierVerificationError("m"), "retry", "connect this computer to the internet once"),
     (TierAuthError("m"), "sibyl init --force", None),

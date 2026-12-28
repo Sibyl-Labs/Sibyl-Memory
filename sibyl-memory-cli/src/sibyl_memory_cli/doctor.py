@@ -183,9 +183,36 @@ def purge_test_rows(db_path: Path, name: str) -> int:
         conn.close()
 
 
+INTEGRITY_STEP = "memory store integrity"
+
+
+def integrity_step(db_path: Path) -> Step:
+    """W7 (2026-12-07): ``check_store`` (quick check, read-only) on the store the
+    round trip would use. A missing file passes ("no store yet")."""
+    if not Path(db_path).exists():
+        return Step(INTEGRITY_STEP, True, "no store yet")
+    try:
+        from sibyl_memory_client import check_store
+        res = check_store(db_path)
+    except Exception as e:  # never let the check itself crash doctor
+        return Step(INTEGRITY_STEP, False, f"could not check: {type(e).__name__}")
+    if res.get("ok"):
+        return Step(INTEGRITY_STEP, True, "quick check ok")
+    if res.get("damage") == "index":
+        step = Step(INTEGRITY_STEP, False, "search index damaged, memories intact")
+        step.damage = "index"
+        return step
+    first = (res.get("messages") or ["damaged"])[0]
+    return Step(INTEGRITY_STEP, False, f"database damaged: {str(first)[:160]}")
+
+
 def run_checks(*, server_cmd: list, db_path: Path, cred_path: Path,
                purge: Callable[[Path, str], int] = purge_test_rows) -> list:
-    steps: list = []
+    steps: list = [integrity_step(db_path)]
+    if not steps[0].ok:
+        # Skip the save and recall round trip: writing to a damaged store helps
+        # nothing, and the store refuses writes until it is restored anyway.
+        return steps
     env = dict(os.environ)
     env["SIBYL_MEMORY_DB"] = str(db_path)
     env["SIBYL_CREDENTIALS"] = str(cred_path)
@@ -521,6 +548,17 @@ def _doctor_handoff(steps: list, server_cmd: Optional[list], checks: list, repai
     ``repairs``: [(check after repair, outcome or None)]."""
     from . import setup as S
     later = tuple(dict.fromkeys(c.hint for c in checks if c.status == "missing" and c.hint))
+    integ = next((s for s in steps if s.name == INTEGRITY_STEP), None)
+    if integ is not None and not integ.ok:
+        from .store_cli import _sib
+        db = Path(getattr(integ, "db_path", None) or "~/.sibyl-memory/memory.db").expanduser()
+        if getattr(integ, "damage", None) == "index":
+            return _sib(db, "memory check --rebuild-index"), None, later
+        if getattr(integ, "has_backup", False):
+            return _sib(db, "memory restore --latest"), None, later
+        return (_sib(db, "memory check --full"),
+                "the memory database is damaged and there is no backup; keep the file and "
+                "tell me how you want to proceed", later)
     if not all(s.ok for s in steps):
         if any("sign-in required" in (s.detail or "") for s in steps):
             return "sibyl init", None, later
@@ -591,9 +629,26 @@ def run_doctor(args: Any) -> int:
     no_harness = bool(getattr(args, "no_harness", False))
     cmd = _server_cmd()
     if cmd is None:
-        steps = [Step("start server", False, "sibyl-memory-mcp not found. Run: pip install sibyl-memory-mcp")]
+        integ = integrity_step(db_path)
+        steps = [integ] + ([] if not integ.ok else
+                           [Step("start server", False,
+                                 "sibyl-memory-mcp not found. Run: pip install sibyl-memory-mcp")])
     else:
         steps = run_checks(server_cmd=cmd, db_path=db_path, cred_path=cred_path)
+    # W7: the store's backups (for the handoff and the last-backup line), and
+    # --fix's only store repair: rebuild indexes when the base data is intact.
+    from .store_cli import last_backup
+    lb = last_backup(db_path) if db_path.exists() else None
+    for s in steps:
+        if s.name == INTEGRITY_STEP:
+            s.has_backup = lb is not None
+            s.db_path = str(db_path)
+    if fix and db_path.exists() and steps and steps[0].name == INTEGRITY_STEP:
+        fixed = _repair_indexes(db_path)
+        if fixed and fixed[0].ok and not steps[0].ok:
+            steps[0] = integrity_step(db_path)
+            steps[0].db_path = str(db_path)
+        steps.extend(fixed)
     server_ok = all(s.ok for s in steps)
 
     verified: dict = {}
@@ -638,10 +693,15 @@ def run_doctor(args: Any) -> int:
     ok = server_ok and not harness_fail
     nxt, human, later = _doctor_handoff(steps, cmd, all_checks, repairs)
 
+    backup_line = ("last backup: " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(lb["mtime"]))
+                   if lb else "last backup: never")
+    if lb is None and db_path.exists() and "sibyl memory backup" not in later:
+        later = later + ("sibyl memory backup",)
     if as_json:
         payload = {
             "ok": ok,
             "server_ok": server_ok,
+            "last_backup": lb,
             "steps": [s.__dict__ for s in steps],
             "harnesses": [asdict(c) for c in all_checks],
             "fix": {"requested": fix, "attempted": attempted, "fixed": fixed_ids},
@@ -662,6 +722,7 @@ def run_doctor(args: Any) -> int:
         if not no_harness:
             _print_harness_report(all_checks, legacy)
     print()
+    print(a.dim(backup_line))
     warned = any(c.level == "warn" for c in all_checks)
     if not ok:
         print(a.err_line("Doctor: some steps failed."))
@@ -672,6 +733,23 @@ def run_doctor(args: Any) -> int:
     print()
     _h.handoff(nxt, human=human, later=later)
     return 0 if ok else 1
+
+
+def _repair_indexes(db_path: Path) -> list:
+    """``--fix``: when only a search index is damaged (the stored memories are
+    intact), rebuild it (``repair_indexes``). Never restores data on its own."""
+    try:
+        from sibyl_memory_client import check_store, repair_indexes
+        res = check_store(db_path, full=True)
+    except Exception:
+        return []
+    if res.get("damage") != "index" and (not res.get("ok") or res.get("index_ok", True)):
+        return []
+    try:
+        how = repair_indexes(db_path)
+        return [Step("rebuild search indexes", True, f"repaired ({how.get('method')})")]
+    except Exception as e:
+        return [Step("rebuild search indexes", False, f"{type(e).__name__}: {e}"[:200])]
 
 
 def _print_steps(steps: list) -> None:

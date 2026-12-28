@@ -36,7 +36,7 @@ Five PyPI packages, one schema family, one architecture.
 
 `sibyl-memory-client` is a local-first agentic memory SDK. SQLite-backed, five-tier hierarchical schema, FTS5 search, multi-tenant by design. No vector database. No embedding model. No external retrieval service. The memory lives on the agent's machine; the substrate is a single file on disk.
 
-> **Privacy disclosure.** Your memory content never leaves the machine. The plugin talks to `api.sibyllabs.org` for these things only: activation (`sibyl init`); an account check-in that renews this computer's access (about once an hour on Free, about once a day on Pro) (account id, this computer's sign-in token, plugin version, OS family; no memory content); a size check when a free account nears its cap (account id, sign-in token, the database's byte size and the proposed delta); and an aggregate count of memory operations (the MCP server and CLI send it unless you opt out with `SIBYL_MEMORY_TELEMETRY=0`; Hermes, since 0.6.0, only if you opt in with `SIBYL_MEMORY_TELEMETRY=1`). The size check and the count also carry this computer's signed access token (account id, tier, cap, device hash, account flags; no personal data). An account is required to use the memory tools; your local data is always readable with `sibyl memory`. Verified against the source in `sibyl-memory-client/src/sibyl_memory_client/` (`_entitlement.py`, `_capcheck.py`, `_heartbeat.py`).
+> **Privacy disclosure.** Your memory content never leaves the machine. The plugin talks to `api.sibyllabs.org` for these things only: activation (`sibyl init`); an account check-in that renews this computer's access (about once an hour on Free, about once a day on Pro) (account id, this computer's sign-in token, plugin version, OS family; no memory content); a size check when a free account nears its cap (account id, sign-in token, the byte size of the stored content and the proposed delta); and an aggregate count of memory operations (the MCP server and CLI send it unless you opt out with `SIBYL_MEMORY_TELEMETRY=0`; Hermes, since 0.6.0, only if you opt in with `SIBYL_MEMORY_TELEMETRY=1`). The size check and the count also carry this computer's signed access token (account id, tier, cap, device hash, account flags; no personal data). An account is required to use the memory tools; your local data is always readable with `sibyl memory`. Verified against the source in `sibyl-memory-client/src/sibyl_memory_client/` (`_entitlement.py`, `_capcheck.py`, `_heartbeat.py`).
 
 The other four packages ride on top: `sibyl-memory-cli` for activation and tier management, `sibyl-memory-hermes` for Hermes Agent integration, `sibyl-memory-mcp` for any MCP-compatible client (Claude Code, Codex, Cursor, Continue), and `sibyl-memory-langgraph` as a LangGraph `BaseStore` adapter.
 
@@ -216,6 +216,27 @@ first they exit quietly, but they stay in your settings until you reinstall and 
 
 Privacy: the lifecycle reads your instruction files to measure and trim them locally; no file
 content and no conversation content ever leaves your machine.
+
+## Your store: credentials, erasing, backups (December 2026 release)
+
+Client 0.11.0, cli 0.8.0, mcp 0.5.0, hermes 0.6.2 and langgraph 0.3.1 ship together; upgrade them
+together (`sibyl update --apply`).
+
+- **Credentials.** Keys belong in a secret manager such as Doppler; memory stores key names only, never values. Memory is not a secret store. If a setting matters, record only that it exists (for example: "OPENAI_API_KEY is set in Doppler, project web, config dev"). If a credential does end up in memory, Sibyl Memory masks it every time memory is read, so it does not come back out. To erase it from disk, delete the memory (forgetting only archives it), then run `sibyl memory compact` in a terminal. Writes store values as given; only the Hermes
+  per-turn journal masks credentials before storing.
+- **Erasing for good.** `memory_forget` archives (recoverable; the text stays on disk). To erase,
+  delete the memory, then run `sibyl memory compact`: it rewrites the search indexes from what
+  remains and truncates the WAL, so no byte of the deleted text is left in the store's files
+  (it exits 1 while another process holds the store open). Backups made earlier still hold it.
+- **Backups and damage.** `sibyl memory backup`, `backups`, `restore --latest`, `check` and
+  `compact`. The first open after the upgrade writes one backup next to the store. `sibyl memory
+  check` tells a damaged search index (`check --rebuild-index` rebuilds it from your memories)
+  from damaged data (`restore --latest`), and `sibyl doctor` checks the database and shows the
+  last backup.
+- **The free cap counts content.** Free is 1.5 MB of stored memory content; search indexes and
+  free pages do not count. Deleting frees room; forgotten (archived) memories still count until
+  you run `sibyl memory purge`, which permanently deletes them. Until January 15, 2027, Free
+  accounts that existed before this release are held to 5 MB of stored content.
 
 Forks: a gate-stripped fork can run the lifecycle code locally (MIT allows it). It gains nothing
 hosted, and its trims land in a store the official path cannot recognize as Pro. No file, flag

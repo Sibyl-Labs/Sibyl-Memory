@@ -374,7 +374,9 @@ def test_cap_gate_estimate_includes_edge_bytes(c) -> None:
     c.set_entity("project", "p", {"x": 1})
     c.set_entity("project", "p", {"x": 1},
                  links=[{"to": REDWOOD, "relation": "part_of", "metadata": {"pad": "z" * 500}}])
-    assert seen[1] - seen[0] >= 500 + _links.EDGE_OVERHEAD_BYTES
+    # Cap cutover (5.1): an update is charged its exact growth (0 here, same
+    # body), so the second estimate is the edge bytes alone.
+    assert seen[1] >= 500 + _links.EDGE_OVERHEAD_BYTES
     c.link(MAYA, REDWOOD, "works_at")
     assert seen[2] >= _links.EDGE_OVERHEAD_BYTES
 
@@ -510,7 +512,7 @@ def test_schema_sql_carries_the_same_v6_ddl() -> None:
 
 def test_fresh_store_is_v6(tmp_path) -> None:
     cl = _client(tmp_path)
-    assert cl.schema_version() == 6
+    assert cl.schema_version() >= 6          # v7 since 0.11.0 (2026-12-07)
     assert cl.storage.count_rows("memory_links", DEFAULT_TENANT) == 0
 
 
@@ -543,7 +545,7 @@ def test_fixture_is_a_real_0_9_0_v5_store(tmp_path) -> None:
 def test_v5_to_v6_migration_copies_entity_relations(tmp_path) -> None:
     db = _v5_copy(tmp_path)
     cl = MemoryClient.local(str(db), entitlement_gate=NullEntitlementGate())
-    assert cl.schema_version() == 6
+    assert cl.schema_version() == 7          # v6 copy, then the v7 (0.11.0) additions
     out = cl.neighbors(MAYA, direction="out")
     got = sorted((e["relation"], e["node"]["key"], e["created_at"]) for e in out["edges"])
     # rel-1 'Works_At' and rel-3 'works_at' fold to one edge (the earlier row

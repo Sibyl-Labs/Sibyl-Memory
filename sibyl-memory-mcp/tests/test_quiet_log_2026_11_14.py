@@ -73,7 +73,10 @@ def test_default_level_prints_no_request_line(tmp_path):
 def test_fastmcp_log_level_raises_it(tmp_path):
     tools, err = _list_tools_stderr(tmp_path, {"FASTMCP_LOG_LEVEL": "info"})
     assert tools
-    assert "Processing request of type ListToolsRequest" in err
+    # rich wraps the INFO line at the stderr width (80 columns when stderr is
+    # a pipe, as in CI), so the request type can land on the next line.
+    assert "Processing request of type" in err
+    assert "ListToolsRequest" in err
 
 
 def test_log_level_parsing(monkeypatch):

@@ -198,7 +198,7 @@ def _entitlement_tool_error(exc: BaseException) -> str:
     return _handoff_tool_error(getattr(exc, "summary", None) or str(exc), nxt, human)
 
 
-_CAP_HUMAN = ("the free 5 MB memory cap is full; Pro is a purchase, so it is your call; "
+_CAP_HUMAN = ("the free memory cap is full; Pro is a purchase, so it is your call; "
               "nothing was deleted")
 _NOT_INITIALIZED_HUMAN = "restart Hermes so the sibyl memory provider loads"
 # A catalog install loads this file straight from the repo, so the SDK package

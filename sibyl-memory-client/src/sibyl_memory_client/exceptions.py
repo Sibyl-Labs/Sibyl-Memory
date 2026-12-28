@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 from . import tiers as _tiers
+from .tiers import free_cap_label
 
 
 # Default upgrade URL for cap / tier-related errors. Kept here as a string
@@ -61,6 +62,31 @@ class _HandoffMixin:
 class StorageError(SibylMemoryError):
     code = "STORAGE_ERROR"
     recovery = "Check disk space and file permissions on ~/.sibyl-memory/."
+
+
+class ShadowHealedError(StorageError):
+    """W6 (2026-12-07): a write failed because the search shadow could not be
+    constructed by this SQLite; the shadow was rebuilt and the write can be
+    retried. ``MemoryClient`` write methods retry once on their own, so this
+    should not reach callers of the client."""
+    code = "RETRY"
+    recovery = "Retry the write."
+
+    def __init__(self, message: str = "The search index was rebuilt for this SQLite "
+                 "version; retry the write.", *, recovery: str | None = None) -> None:
+        super().__init__(message, recovery=recovery)
+
+
+class StoreCorruptError(StorageError):
+    """W7 (2026-12-07): the SQLite file itself is damaged (SQLITE_CORRUPT or
+    SQLITE_NOTADB). Writes stop on this Storage until a repair or restore."""
+    code = "STORE_DAMAGED"
+    recovery = ("Run `sibyl memory check`: it tells a damaged search index (rebuilt from "
+                "your memories) from damaged data (restored from a backup).")
+
+    def __init__(self, message: str = "The memory database file is damaged.", *,
+                 recovery: str | None = None) -> None:
+        super().__init__(message, recovery=recovery)
 
 
 class SchemaError(SibylMemoryError):
@@ -119,7 +145,7 @@ class TierGateError(_HandoffMixin, SibylMemoryError):
 
 
 class CapExceededError(_HandoffMixin, SibylMemoryError):
-    """Raised when a free-tier user tries to write past the 5 MB cap.
+    """Raised when a free-tier user tries to write past the free cap.
 
     Carries the upgrade URL so callers (CLIs, IDEs, agent frameworks) can
     render a clean upgrade prompt.
@@ -132,11 +158,12 @@ class CapExceededError(_HandoffMixin, SibylMemoryError):
 
     code = "CAP_EXCEEDED"
     next = "sibyl upgrade"
-    human_action = ("the free 5 MB memory cap is full; Pro is a purchase, so it is your call; "
-                    "nothing was deleted")
+    human_action = (f"the free {free_cap_label()} memory cap is full; Pro is a purchase, so it "
+                    "is your call; nothing was deleted")
     recovery = (
-        "Upgrade to Pro to remove the 5 MB cap. See "
-        "https://docs.sibyllabs.org/memory/tiers for options."
+        f"Upgrade to Pro to remove the {free_cap_label()} cap, or free room: delete memories you "
+        "no longer need, and run sibyl memory purge in a terminal to permanently delete forgotten "
+        "ones. See https://docs.sibyllabs.org/memory/tiers for options."
     )
 
     def __init__(
@@ -170,7 +197,7 @@ class TierVerificationError(_HandoffMixin, SibylMemoryError):
     human_action = "connect this computer to the internet once"
     recovery = (
         "Connect to the internet so the SDK can verify your account, or "
-        "stay under the 5 MB free-tier cap until you're online."
+        f"stay under the {free_cap_label()} free-tier cap until you're online."
     )
 
 
@@ -191,7 +218,7 @@ class TierAuthError(TierVerificationError):
     human_action = None
     recovery = (
         "Your account could not be authorized (token invalid, expired, or "
-        "revoked). Re-run `sibyl init` to refresh credentials. The free 5 MB "
+        f"revoked). Re-run `sibyl init` to refresh credentials. The free {free_cap_label()} "
         "cap is enforced until your account is re-verified."
     )
 

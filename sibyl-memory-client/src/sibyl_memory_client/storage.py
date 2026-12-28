@@ -20,6 +20,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from .exceptions import SchemaError, StorageError
+from .exceptions import SchemaError, ShadowHealedError, StorageError, StoreCorruptError
 
 _log = logging.getLogger("sibyl_memory_client.storage")
 
@@ -68,6 +69,8 @@ from .shadow import assert_sqlite_supported as _assert_sqlite_supported
 # Ordinary lock wait, and the widened one that covers a schema apply plus a
 # shadow re-backfill on a large store (review finding 4).
 _BUSY_TIMEOUT_MS = 5000
+# W6: at most one write-path shadow heal per Storage per this many seconds.
+_SHADOW_HEAL_INTERVAL_S = 60.0
 _MIGRATION_BUSY_TIMEOUT_MS = 180000
 
 # v0.4.0 (2026-05-18, external-test RED finding): the SQLite DB holds every entity
@@ -132,41 +135,53 @@ def loads(blob: str | None) -> Any:
 
 
 def db_size_bytes(db_path: str | Path) -> int:
-    """Return the WAL-inclusive logical footprint of a SQLite database.
+    """Return the size the free-tier cap charges for one store.
 
-    CAP-1 (2026-06-25 pre-launch audit): the free-tier cap must account for data
-    that has been committed but still lives in ``memory.db-wal`` (WAL journal
-    mode is the default here). Sizing ``memory.db`` alone under-reports during
-    write bursts, letting a user grow past the cap before the checkpoint folds
-    the WAL back in.
+    W5 (panel review 2026-12-07): the cap measures STORED CONTENT BYTES, read
+    from the trigger-maintained ``sibyl_memory_usage`` counter (usage.py), so
+    derived indexes (porter FTS, the trigram shadow, its map) and free pages are
+    never charged and deleting or forgetting frees room at once. When the usage
+    row exists and reads 0, this returns 0.
 
-    The authoritative measure is the SQLite *logical* size — ``page_count *
-    page_size`` — read over a short-lived connection. ``page_count`` reflects
-    every page the database logically holds, including committed pages still in
-    the WAL, so it counts WAL-resident data WITHOUT the transient over-count a
-    raw ``main + -wal`` file-byte sum produces (the WAL holds rewritten copies of
-    existing pages during a burst, not purely net-new bytes). This is the same
-    number ``Storage.logical_size_bytes`` reads inside a transaction, so the
-    pre-write estimate and the in-transaction CAP-2 check agree.
-
-    Falls back to the file-byte sum (main + -wal + -shm) if the logical read
-    fails for any reason (locked DB, pre-open path, non-SQLite file) — a sum
-    that is never an UNDER-count, which is the safe direction for a cap.
+    A store not yet opened by 0.11.0 has no counter. F1 (cap cutover review
+    2026-12-13): it is measured by the same content figure, recounted read-only
+    (``usage.count_content_bytes``, one aggregate per metered table, read
+    through the WAL), never by its file or page size: a sibling 0.10.0 store
+    (a second Hermes profile, the SDK default store) must not add file-scale
+    bytes to a content-scale total. The store is opened read-only and is not
+    migrated or written. A SQLite file with none of the plugin's tables is
+    measured by its LIVE pages, ``(page_count - freelist_count) * page_size``
+    (CAP-1: ``page_count`` includes committed pages still in the WAL). When
+    the file cannot be read at all (locked DB, non-SQLite file) the main +
+    -wal + -shm file-byte sum is returned, which never UNDER-counts.
     """
     main = Path(db_path)
     if main.exists():
-        try:
-            conn = sqlite3.connect(str(main), timeout=1.0)
+        for uri in (True, False):
             try:
-                page_count = conn.execute("PRAGMA page_count").fetchone()[0]
-                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-                logical = int(page_count) * int(page_size)
-                if logical > 0:
-                    return logical
-            finally:
-                conn.close()
-        except (sqlite3.Error, TypeError, IndexError, OSError):
-            pass  # fall through to the file-sum lower-effort path
+                if uri:
+                    import urllib.parse
+                    conn = sqlite3.connect("file:" + urllib.parse.quote(str(main)) + "?mode=ro",
+                                           uri=True, timeout=1.0)
+                else:
+                    conn = sqlite3.connect(str(main), timeout=1.0)
+                try:
+                    from .usage import METERED, count_content_bytes, read_usage
+                    content = read_usage(conn)
+                    if content is not None:
+                        return content
+                    names = {r[0] for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")}
+                    if names & set(METERED):
+                        return count_content_bytes(conn)
+                    live = _live_page_bytes(conn)
+                    if live > 0:
+                        return live
+                    break
+                finally:
+                    conn.close()
+            except (sqlite3.Error, TypeError, IndexError, OSError):
+                continue  # read-only open refused: one plain open, then the file sum
     total = 0
     for path in (main, main.with_name(main.name + "-wal"),
                  main.with_name(main.name + "-shm")):
@@ -178,10 +193,69 @@ def db_size_bytes(db_path: str | Path) -> int:
     return total
 
 
+def _live_page_bytes(conn: sqlite3.Connection) -> int:
+    """``(page_count - freelist_count) * page_size``; 0 on any failure."""
+    try:
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        return max(0, page_count - free) * page_size
+    except (sqlite3.Error, TypeError, IndexError, ValueError):
+        return 0
+
+
+def _is_corruption(e: BaseException) -> bool:
+    """True for SQLITE_CORRUPT / SQLITE_NOTADB (W7, 2026-12-07).
+
+    ``sqlite_errorcode`` exists on Python 3.11+ only; below that the message is
+    matched. Only the exact SQLite phrasings count: SQLite also says "malformed
+    JSON" and "malformed MATCH expression", which are not file damage."""
+    if not isinstance(e, sqlite3.Error):
+        return False
+    code = getattr(e, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in (11, 26)
+    msg = str(e).strip().lower()
+    return (msg.startswith("database disk image is malformed")
+            or msg.startswith("file is not a database"))
+
+
+def _is_plugin_home(parent: Path) -> bool:
+    """True when ``parent`` is, or is inside, a directory the plugin owns.
+
+    The plugin homes are ``~/.sibyl-memory`` and ``<HERMES_HOME or ~/.hermes>/
+    sibyl``. Resolved paths are compared; any ``OSError`` means False (the safe
+    direction: a directory we cannot classify is left alone)."""
+    try:
+        p = Path(parent).resolve()
+        home = Path.home()
+        hermes_home = Path(os.environ.get("HERMES_HOME") or (home / ".hermes")).expanduser()
+        roots = (home / ".sibyl-memory", hermes_home / "sibyl")
+        for root in roots:
+            r = root.resolve()
+            if p == r or r in p.parents:
+                return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return False
+
+
+def _tighten_dir(d: Path) -> None:
+    """chmod ``d`` to 0700, best effort, and never a directory another uid owns."""
+    if not hasattr(os, "chmod"):
+        return
+    try:
+        if hasattr(os, "getuid") and os.stat(d).st_uid != os.getuid():
+            return
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
 class Storage:
     """SQLite connection wrapper with schema bootstrap + transaction helpers."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, tighten_parent: bool | None = None):
         raw = Path(db_path).expanduser()
         # SEC-12: reject a symlinked or hardlinked database file before opening.
         # Path.resolve() follows symlinks, and Path.is_symlink() is False for
@@ -213,15 +287,23 @@ class Storage:
         # later perms-tightening chmod would retarget through it. Guard the
         # sidecars with the same is_symlink() / st_nlink checks as the main file.
         self._reject_symlinked_sidecars()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent = self.db_path.parent
+        created = not parent.exists()
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Hardening #4b: ``mkdir(mode=0o700)`` is a no-op on an existing dir, so
         # the storage directory can persist at a loose (umask-derived) mode.
-        # Tighten explicitly (best-effort; guarded for chmod-less platforms).
-        if hasattr(os, "chmod"):
-            try:
-                os.chmod(self.db_path.parent, 0o700)
-            except OSError:
-                pass
+        # W11 (panel review 2026-12-07): the path is user-supplied (--db,
+        # SIBYL_MEMORY_DB, MemoryClient.local(path), the LangGraph store), so the
+        # tightening applies only to a directory the plugin owns: one this open
+        # created, or the plugin home (~/.sibyl-memory, <HERMES_HOME>/sibyl).
+        # A store placed in a user directory is protected by the 0600 file
+        # modes (_tighten_db_file_perms), never by changing the user's directory.
+        if tighten_parent is None:
+            tighten = created or _is_plugin_home(parent)
+        else:
+            tighten = bool(tighten_parent)
+        if tighten:
+            _tighten_dir(parent)
         # Per-instance thread-local cache (avoids leaking connections across
         # Storage instances pointing at different files).
         self._tls = threading.local()
@@ -239,6 +321,10 @@ class Storage:
         # thread has exited, keeping the live-connection count bounded.
         self._conn_registry: list[tuple[weakref.ref, sqlite3.Connection]] = []
         self._registry_lock = threading.Lock()
+        # W7: set when SQLite reports the file itself damaged; writes stop on
+        # this Storage until a restore clears it (reads are still tried).
+        self._corrupt = False
+        self._last_shadow_heal: float | None = None
         # Bootstrap schema on first open (idempotent)
         self._ensure_schema()
         # v0.4.0 (external-test RED finding): tighten file permissions on the main DB
@@ -338,10 +424,26 @@ class Storage:
                 recovery="Check disk space, file permissions, and that no other process holds an exclusive lock.",
             ) from e
 
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")  # safe with WAL, faster than FULL
-        conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            # W2 (2026-12-07): freed pages are zeroed, so deleted content
+            # does not linger in free pages (the platform default varies).
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")  # safe with WAL, faster than FULL
+            conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
+        except sqlite3.Error as e:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            if _is_corruption(e):
+                self._corrupt = True
+                raise StoreCorruptError() from e
+            raise StorageError(
+                f"Could not open the local SQLite database: {type(e).__name__}",
+                recovery="Check disk space, file permissions, and that no other process holds an exclusive lock.",
+            ) from e
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -371,6 +473,11 @@ class Storage:
         try:
             yield conn
         except sqlite3.Error as e:
+            if _is_corruption(e):
+                # W7: a damaged file gets a typed error naming the restore path,
+                # and writes stop on this Storage until a restore.
+                self._corrupt = True
+                raise StoreCorruptError() from e
             raise StorageError(
                 f"SQLite error: {type(e).__name__}",
                 recovery="See exception cause for detail; consider checking schema version and disk health.",
@@ -400,16 +507,20 @@ class Storage:
         to autocommit (chained as __context__), then re-raise the original COMMIT
         error so the caller still sees the true failure.
         """
+        if self._corrupt:
+            # W7: no write lands on a file SQLite reported damaged.
+            raise StoreCorruptError()
         with self.connection() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
-            except Exception:
+            except Exception as exc:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     # Do not mask the original error with a rollback failure.
                     pass
+                self._heal_shadow_after_failure(conn, exc)
                 raise
             else:
                 try:
@@ -423,6 +534,50 @@ class Storage:
                     except sqlite3.Error:
                         pass
                     raise
+
+    def _heal_shadow_after_failure(self, conn: sqlite3.Connection, exc: BaseException) -> None:
+        """W6 (2026-12-07): a write that failed because the search shadow cannot
+        be constructed heals the shadow and asks the caller to retry.
+
+        Runs only when the error (or its cause) is a ``sqlite3.Error`` of the
+        healable class AND the shadow probe fails. The probe is the guard that
+        keeps a genuinely damaged database ("database disk image is malformed"
+        also matches a healable marker) from rebuilding the shadow on every
+        failed write. At most one heal per 60 seconds per Storage. A successful
+        heal raises ``ShadowHealedError`` (chained from the original error); the
+        client retries the write once. Otherwise this returns and the caller
+        re-raises the original error."""
+        from . import shadow as _shadow
+        err = exc if isinstance(exc, sqlite3.Error) else exc.__cause__
+        if not isinstance(err, sqlite3.Error) or not _shadow._is_healable(err):
+            return
+        now = time.monotonic()
+        last = getattr(self, "_last_shadow_heal", None)
+        if last is not None and now - last < _SHADOW_HEAL_INTERVAL_S:
+            return
+        try:
+            if _shadow.shadow_usable(conn):
+                return
+        except sqlite3.Error:
+            return
+        self._last_shadow_heal = now
+        healed = False
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {int(_MIGRATION_BUSY_TIMEOUT_MS)}")
+            healed = _shadow.heal(conn)
+        except sqlite3.Error:
+            healed = False
+        finally:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
+            except sqlite3.Error:
+                pass
+        if healed:
+            _log.warning("search shadow rebuilt after a failed write (%s)", type(err).__name__)
+            raise ShadowHealedError(
+                "The search index was rebuilt for this SQLite version; retry the write.",
+                recovery="Retry the write. The client retries it once on its own.",
+            ) from exc
 
     def _ensure_schema(self) -> None:
         """Apply the canonical schema. Idempotent: safe to call on every open.
@@ -438,6 +593,9 @@ class Storage:
         names neither the minimum nor the found version. One number, enforced,
         living in shadow.py next to the tokenizer it is a floor for."""
         _assert_sqlite_supported()
+        # R7: the one automatic backup, taken before the schema 7 upgrade only.
+        from .backup import pre_upgrade_snapshot
+        pre_upgrade_snapshot(self.db_path)
         if not _SCHEMA_PATH.exists():
             raise SchemaError(
                 "Schema file missing from package install",
@@ -467,6 +625,9 @@ class Storage:
             try:
                 conn.executescript(sql)
             except sqlite3.Error as e:
+                if _is_corruption(e):
+                    self._corrupt = True
+                    raise StoreCorruptError() from e
                 raise SchemaError(
                     f"Failed to apply schema: {e}",
                     # The floor is asserted above and stated in ONE place
@@ -481,6 +642,8 @@ class Storage:
         # additive ALTERs + stamp backfill for stores created before they
         # shipped, in ONE transaction (crash-atomic; re-checked under the lock).
         self._migrate_links_identity()
+        # W5 (2026-12-07): the stored-content counter the free cap reads.
+        self._migrate_usage()
         # Run migrations that need imperative work beyond CREATE IF NOT EXISTS,
         # still under the widened timeout, then restore the default on every
         # connection this Storage holds.
@@ -502,6 +665,8 @@ class Storage:
                     if isinstance(receipt, dict):
                         _log.info("memory_links (v6) migration receipt: %s",
                                   json.dumps(receipt, sort_keys=True))
+        except StoreCorruptError:
+            raise
         except (sqlite3.Error, StorageError) as e:
             raise SchemaError(
                 f"memory_links (v6) migration failed: {type(e).__name__}",
@@ -519,9 +684,34 @@ class Storage:
                 if _links.needs_identity_columns(conn):
                     n = _links.apply_identity_columns(conn)
                     _log.info("memory_links identity columns added; %d edge sides stamped", n)
+        except StoreCorruptError:
+            raise
         except (sqlite3.Error, StorageError) as e:
             raise SchemaError(
                 f"memory_links identity-column migration failed: {type(e).__name__}",
+                recovery="Nothing was changed (the migration is one transaction). Check disk "
+                         "space and file permissions on the store, then retry.",
+            ) from e
+
+    def _migrate_usage(self) -> None:
+        """Create the usage counter and its triggers, and count once (W5).
+
+        Fast path: a cheap sqlite_master + one-row read, no write lock. A store
+        without the counter (or with a trigger missing) is counted exactly in
+        ONE transaction, re-checked under the write lock."""
+        from .usage import ensure_usage, usage_current
+        with self.connection() as conn:
+            if usage_current(conn):
+                return
+        try:
+            with self.transaction() as conn:
+                if not usage_current(conn):
+                    ensure_usage(conn)
+        except StoreCorruptError:
+            raise
+        except (sqlite3.Error, StorageError) as e:
+            raise SchemaError(
+                f"usage counter migration failed: {type(e).__name__}",
                 recovery="Nothing was changed (the migration is one transaction). Check disk "
                          "space and file permissions on the store, then retry.",
             ) from e
@@ -578,8 +768,13 @@ class Storage:
                 or "content='entities'" not in sql.replace(" ", "")
             )
             marker = self._fts_marker(conn)
-            from .shadow import shadow_table_exists, shadow_triggers_complete
-            shadow_ok = shadow_table_exists(conn)
+            from .shadow import shadow_triggers_complete, shadow_usable
+            # W6 (2026-12-07): present in sqlite_master is not enough; the
+            # shadow must also be constructible by THIS SQLite, or every
+            # base-table write fails in its triggers. An unusable shadow falls
+            # through to apply_shadow_migration, which force-drops it and
+            # recreates it with the locally supported tokenizer clause.
+            shadow_ok = shadow_usable(conn)
             # F1 (Fable hardening 2026-08-06): the shadow TABLE existing is not
             # sufficient — the shadow is only kept consistent by its 10
             # maintenance triggers. An out-of-band trigger drop leaves the table
@@ -593,11 +788,16 @@ class Storage:
             # in shadow._heal, and a store healed by an OLD client keeps the NEW
             # marker over the OLD rendering. One O(1) sampled row closes that,
             # whoever wrote it and whatever the marker claims.
-            from .shadow import rendering_is_current
+            from .shadow import rendering_is_current, shadow_format_current
             shadow_rendering_ok = rendering_is_current(conn)
+            # W8+W9 (2026-12-07): the marker-7 storage shape (external content
+            # over search_shadow_src, keyed by search_shadow_map). A store whose
+            # shadow is still the standalone pre-7 table is rebuilt once.
+            shadow_format_ok = shadow_format_current(conn)
 
         if (not needs_v3_shape and marker >= _SHADOW_MARKER
-                and shadow_ok and shadow_triggers_ok and shadow_rendering_ok):
+                and shadow_ok and shadow_triggers_ok and shadow_rendering_ok
+                and shadow_format_ok):
             # v3 external-content shape, the index was rebuilt + committed under
             # this client, AND the v4 shadow is present WITH its full trigger set.
             # Fast path: O(1), no scan, no rebuild, no shadow count(*) probe
@@ -639,7 +839,7 @@ class Storage:
             # (CREATE IF NOT EXISTS + DELETE + backfill), so recreating triggers
             # and re-backfilling restores shadow↔base consistency.
             if (marker < _SHADOW_MARKER or not shadow_ok or not shadow_triggers_ok
-                    or not shadow_rendering_ok):
+                    or not shadow_rendering_ok or not shadow_format_ok):
                 from .shadow import apply_shadow_migration
                 with self.transaction() as conn:
                     # The re-backfill is O(rows) and holds the write lock for
@@ -647,10 +847,12 @@ class Storage:
                     # is widened in _ensure_schema, on the connection that waits.
                     apply_shadow_migration(conn)
                     conn.execute(f"PRAGMA user_version = {int(_SHADOW_MARKER)}")
+        except StoreCorruptError:
+            raise
         except (sqlite3.Error, StorageError, SchemaError) as e:
             raise SchemaError(
                 f"FTS5 index migration/rebuild failed: {type(e).__name__}",
-                recovery="Back up your memory.db, then delete it; the next open will create a fresh v4 DB. Your base-table data is unaffected by an FTS index / search-shadow rebuild failure: both rebuild from the base tables on the next open.",
+                recovery="Run `sibyl memory check --rebuild-index`. Your stored memories are unaffected: both search indexes rebuild from the base tables.",
             ) from e
 
     def _rebuild_fts_indexes(self, conn: sqlite3.Connection) -> None:
@@ -664,6 +866,18 @@ class Storage:
         backfilled from journal_events. Clearing first keeps the backfill
         duplicate-free when this runs against an already-populated index (the
         rebuild-on-upgrade path)."""
+        self._rebuild_porter_indexes(conn)
+        # v0.5.0 (spec §5): the folded-trigram search shadow is derived state too,
+        # so the existing heal/rebuild path covers it. rebuild_shadow is a no-op
+        # when the shadow table is absent (e.g. a fresh DB whose shadow is created
+        # by the later v4 migration step, so this v3 rebuild must not require it).
+        from .shadow import rebuild_shadow
+        rebuild_shadow(conn)
+
+    @staticmethod
+    def _rebuild_porter_indexes(conn: sqlite3.Connection) -> None:
+        """The four porter-unicode61 indexes only (the part of the rebuild a
+        VACUUM makes necessary: they key on implicit base-table rowids)."""
         conn.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
         conn.execute("INSERT INTO state_documents_fts(state_documents_fts) VALUES('rebuild')")
         conn.execute("INSERT INTO reference_documents_fts(reference_documents_fts) VALUES('rebuild')")
@@ -678,12 +892,6 @@ class Storage:
               FROM journal_events
             """
         )
-        # v0.5.0 (spec §5): the folded-trigram search shadow is derived state too,
-        # so the existing heal/rebuild path covers it. rebuild_shadow is a no-op
-        # when the shadow table is absent (e.g. a fresh DB whose shadow is created
-        # by the later v4 migration step, so this v3 rebuild must not require it).
-        from .shadow import rebuild_shadow
-        rebuild_shadow(conn)
 
     @staticmethod
     def _fts_marker(conn: sqlite3.Connection) -> int:
@@ -741,21 +949,248 @@ class Storage:
 
     @staticmethod
     def logical_size_bytes(conn: sqlite3.Connection) -> int:
-        """Return the logical DB size (page_count * page_size) on a connection.
+        """Return the size the cap charges, read on ``conn``.
 
-        CAP-2 (2026-06-25 pre-launch audit): inside an open transaction this
-        already reflects the pages the pending INSERT/UPDATE will occupy, so it
-        is the reliable "true size immediately before commit" signal that a raw
-        file ``stat`` cannot give mid-transaction (WAL has not folded back yet).
-        Used by the write paths to gate on the ABSOLUTE resulting footprint
-        rather than a pre-write byte estimate.
+        W5 (2026-12-07): stored content bytes from the usage counter. Inside a
+        write transaction the triggers have already added the staged rows, so
+        the CAP-2 recheck ("true size immediately before commit") stays exact.
+        Without a counter (never on a store this client opened, kept for safety)
+        the live pages ``(page_count - freelist_count) * page_size``; 0 only on
+        total failure (the caller treats 0 as "measurement unavailable" and
+        fails closed, see ``client._verify_committed_size``).
         """
+        from .usage import read_usage
+        content = read_usage(conn)
+        if content is not None:
+            return content
+        return _live_page_bytes(conn)
+
+    @staticmethod
+    def file_size_bytes(conn: sqlite3.Connection) -> int:
+        """``page_count * page_size``: the database's logical file size, for
+        status displays and compaction reports (never for the cap)."""
         try:
             page_count = conn.execute("PRAGMA page_count").fetchone()[0]
             page_size = conn.execute("PRAGMA page_size").fetchone()[0]
             return int(page_count) * int(page_size)
         except (sqlite3.Error, TypeError, IndexError):
             return 0
+
+    def _disk_bytes(self) -> int:
+        """Bytes on disk: the main file plus its WAL."""
+        total = 0
+        for path in (self.db_path, self.db_path.with_name(self.db_path.name + "-wal")):
+            try:
+                total += path.stat().st_size
+            except OSError:
+                pass
+        return total
+
+    _FTS_TABLES = ("entities_fts", "state_documents_fts", "reference_documents_fts",
+                   "journal_events_fts", "search_shadow")
+
+    def optimize_fts(self, conn: sqlite3.Connection) -> dict[str, bool]:
+        """Run the FTS5 'optimize' command on every FTS table (merged segments
+        drop postings of deleted rows). Each in its own statement; a failure is
+        recorded, never raised."""
+        out: dict[str, bool] = {}
+        for t in self._FTS_TABLES:
+            try:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                (t,)).fetchone() is None:
+                    continue
+                conn.execute(f"INSERT INTO {t}({t}) VALUES('optimize')")
+                out[t] = True
+            except sqlite3.Error:
+                out[t] = False
+        return out
+
+    _JOURNAL_FTS_BACKFILL = """
+        INSERT INTO journal_events_fts(rowid, ts, payload, tenant_id, event_id)
+        SELECT rowid, ts,
+               COALESCE(evaluated,'') || ' ' || COALESCE(acted,'') || ' ' ||
+               COALESCE(forward,'') || ' ' || COALESCE(extra,''),
+               tenant_id, id
+          FROM journal_events
+    """
+
+    def scrub_fts(self, conn: sqlite3.Connection) -> dict[str, bool]:
+        """Rewrite every FTS index from the rows that still exist, so no term
+        of a deleted row stays in an index page (W2, 2026-12-08; run by
+        ``compact`` since 2026-12-13). The caller holds the write transaction.
+
+        'optimize' is not enough for erasure. FTS5 records a delete as a
+        tombstone entry under the deleted row's terms and only drops those
+        entries when a merge writes the oldest level of the index. On a store
+        with some history (a single merged segment below the last level, which
+        is the normal state after automerge or an earlier optimize) the merge
+        keeps the tombstones, 'optimize' then sees one segment and does
+        nothing, and the erased words stay readable in ``*_data`` for good.
+        VACUUM copies them along. So:
+
+        * the three external-content porter indexes and the trigram shadow use
+          the FTS5 'rebuild' command, which discards the whole index and
+          reindexes from the content rows;
+        * ``journal_events_fts`` is a standalone table ('rebuild' and
+          'delete-all' are refused for it, and a plain DELETE only adds more
+          tombstones), so it is dropped, recreated from its own stored DDL and
+          backfilled. Its triggers live on ``journal_events`` and survive.
+
+        ``secure_delete`` (on for every Storage connection) zeroes the pages
+        the old indexes occupied. A failure is recorded per table, not raised
+        (the caller decides; ``compact`` reports it)."""
+        out: dict[str, bool] = {}
+
+        def _has(name: str) -> bool:
+            return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                (name,)).fetchone() is not None
+
+        for t in ("entities_fts", "state_documents_fts", "reference_documents_fts",
+                  "search_shadow"):
+            try:
+                if not _has(t):
+                    continue
+                conn.execute(f"INSERT INTO {t}({t}) VALUES('rebuild')")
+                out[t] = True
+            except sqlite3.Error:
+                out[t] = False
+        try:
+            row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' "
+                               "AND name='journal_events_fts'").fetchone()
+            if row is not None and row[0]:
+                conn.execute("SAVEPOINT scrub_journal_fts")
+                try:
+                    conn.execute("DROP TABLE journal_events_fts")
+                    conn.execute(row[0])
+                    conn.execute(self._JOURNAL_FTS_BACKFILL)
+                    conn.execute("RELEASE scrub_journal_fts")
+                except sqlite3.Error:
+                    conn.execute("ROLLBACK TO scrub_journal_fts")
+                    conn.execute("RELEASE scrub_journal_fts")
+                    raise
+                out["journal_events_fts"] = True
+        except sqlite3.Error:
+            out["journal_events_fts"] = False
+        return out
+
+    def compact(self) -> dict[str, int]:
+        """Reclaim free pages and rebuild every index (W5, 2026-12-07).
+
+        1. ``before`` = bytes on disk (main + WAL).
+        2. One transaction: ``scrub_fts`` rewrites every FTS index (the three
+           porter indexes and the trigram shadow by FTS5 'rebuild', the journal
+           index dropped, recreated and backfilled) from the rows that exist,
+           so no word of a deleted row survives as an FTS5 tombstone; then FTS5
+           'optimize' on all five, and ``PRAGMA user_version = 2``, below the
+           FTS rebuild marker. That is the "indexes must be rebuilt" signal the
+           open path already understands, so a crash anywhere after this step
+           is healed by the next open. The scrub runs BEFORE the VACUUM so the
+           pages the old index segments held are freed (and zeroed:
+           ``secure_delete``) and the VACUUM copies none of them.
+        3. Close every connection; ``VACUUM`` on a fresh autocommit connection
+           with the migration busy timeout. The porter indexes are external
+           content keyed on the implicit rowid of TEXT-keyed tables and the
+           journal index reuses the journal rowid; SQLite may renumber those
+           rowids on VACUUM, which is why step 4 is not optional.
+        4. Under the widened timeout, one transaction rebuilds the porter and
+           journal indexes and stamps the marker back (7 when the shadow is
+           current: its map ids are an INTEGER PRIMARY KEY, which VACUUM keeps;
+           otherwise 3 and ``_migrate_if_needed`` rebuilds the shadow too).
+        5. Recount the usage counter, ``PRAGMA wal_checkpoint(TRUNCATE)``,
+           tighten file modes.
+
+        Erasure (finish-up 2026-12-13): delete a memory, then compact. After
+        both, no text of the deleted row is left in the database file, its
+        indexes or the WAL (``wal_truncated`` is false when another process
+        holds a read transaction and the WAL could not be truncated; run it
+        again when the other agents are idle). Forgetting archives: an
+        archived body stays on disk by design. Backups made earlier still
+        hold the text.
+
+        This is the only caller of VACUUM in the package. Returns
+        ``{"before_bytes", "after_bytes", "content_bytes", "indexes_scrubbed",
+        "wal_truncated"}`` (the last two added 2026-12-13; ``indexes_scrubbed``
+        maps each FTS table to True when its rewrite succeeded).
+        """
+        from .usage import recount
+        before = self._disk_bytes()
+        with self.transaction() as conn:
+            scrubbed = self.scrub_fts(conn)
+            self.optimize_fts(conn)
+            conn.execute("PRAGMA user_version = 2")
+        self.close()
+        raw = sqlite3.connect(str(self.db_path), isolation_level=None,
+                              timeout=_MIGRATION_BUSY_TIMEOUT_MS / 1000)
+        try:
+            raw.execute(f"PRAGMA busy_timeout = {int(_MIGRATION_BUSY_TIMEOUT_MS)}")
+            raw.execute("PRAGMA secure_delete = ON")
+            raw.execute("VACUUM")
+        except sqlite3.Error as e:
+            raise StorageError(
+                f"Compaction failed: {type(e).__name__}",
+                recovery="Close other agents using this memory store and retry. Nothing "
+                         "was lost: the indexes rebuild on the next open.",
+            ) from e
+        finally:
+            raw.close()
+        with self.connection() as conn:
+            conn.execute(f"PRAGMA busy_timeout = {int(_MIGRATION_BUSY_TIMEOUT_MS)}")
+        try:
+            # The porter indexes (and the journal index) key on base-table
+            # rowids, so they are rebuilt. The shadow keys on its own map ids
+            # (an INTEGER PRIMARY KEY, which VACUUM preserves) and joins by
+            # business key, so a current, usable shadow is kept as is; any other
+            # shadow is rebuilt by _migrate_if_needed below.
+            from .shadow import (shadow_format_current, shadow_triggers_complete,
+                                 shadow_usable)
+            with self.transaction() as conn:
+                self._rebuild_porter_indexes(conn)
+                keep_shadow = (shadow_format_current(conn) and shadow_usable(conn)
+                               and shadow_triggers_complete(conn))
+                conn.execute(f"PRAGMA user_version = "
+                             f"{int(_SHADOW_MARKER if keep_shadow else _FTS_REBUILD_MARKER)}")
+            self._migrate_if_needed()
+            with self.transaction() as conn:
+                content = recount(conn)
+            wal_truncated = False
+            with self.connection() as conn:
+                try:
+                    row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    wal_truncated = row is not None and int(row[0]) == 0
+                except sqlite3.Error:
+                    pass
+            if wal_truncated:
+                wal = Path(str(self.db_path) + "-wal")
+                try:
+                    wal_truncated = not wal.exists() or wal.stat().st_size == 0
+                except OSError:
+                    wal_truncated = False
+        finally:
+            with self.connection() as conn:
+                conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
+        self._tighten_db_file_perms()
+        return {"before_bytes": before, "after_bytes": self._disk_bytes(),
+                "content_bytes": content, "indexes_scrubbed": scrubbed,
+                "wal_truncated": wal_truncated}
+
+    def rebuild_indexes(self) -> None:
+        """Rebuild every derived index from the base tables in ONE transaction:
+        the porter FTS indexes, the trigram shadow (dropped and recreated with
+        the local tokenizer clause), the markers, and the usage counter."""
+        from .shadow import apply_shadow_migration
+        from .usage import ensure_usage, recount
+        with self.connection() as conn:
+            conn.execute(f"PRAGMA busy_timeout = {int(_MIGRATION_BUSY_TIMEOUT_MS)}")
+        try:
+            with self.transaction() as conn:
+                self._rebuild_fts_indexes(conn)
+                apply_shadow_migration(conn)
+                conn.execute(f"PRAGMA user_version = {int(_SHADOW_MARKER)}")
+                ensure_usage(conn)
+                recount(conn)
+        finally:
+            with self.connection() as conn:
+                conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
 
     def count_rows(self, table: str, tenant_id: str) -> int:
         """Return COUNT(*) for a tenant in one of the canonical tables.

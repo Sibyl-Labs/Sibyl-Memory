@@ -21,7 +21,7 @@ Sibyl Memory runs on Linux, macOS (Apple Silicon and Intel), and Windows through
 
 **Hermes plugin catalog (listing pending).** The `hermes-catalog/` folder of this repo is the catalog package (the same adapter, byte for byte). Once Sibyl is listed in the catalog, `hermes plugins install sibyl` will load it and install `sibyl-memory-hermes` and `sibyl-memory-client` into Hermes' environment; then run `sibyl init` and `sibyl setup hermes` as below. Until then, install with pip as above.
 
-**Upgrading.** The packages ship as one release train (client 0.10.0, mcp 0.4.2, hermes 0.6.1, cli 0.7.0), and each one requires the client of its own release. Upgrade them together, never one alone:
+**Upgrading.** The packages ship as one release train (client 0.11.0, mcp 0.5.0, hermes 0.6.2, cli 0.8.0, langgraph 0.3.1), and each one requires the client of its own release. Upgrade them together, never one alone:
 
 ```bash
 sibyl update --apply
@@ -74,6 +74,16 @@ Read by the bundled Hermes adapter only. `SibylMemoryProvider` used directly (ab
 | `SIBYL_TENANT_ID` | unset | Non-secret tenant override. When set to a non-empty value it becomes the active tenant and wins over the tenant in `credentials.json`. Blank or unset leaves tenant resolution untouched. This is an identifier, not a secret. |
 
 Precedence: explicit `SIBYL_TENANT_ID` > `credentials.json` (`tenant_id` then `account_id`) > the shared default tenant. Set it when one machine or container needs to target a specific tenant without editing the credential file.
+
+## Credentials (0.6.2)
+
+Keys belong in a secret manager such as Doppler; memory stores key names only, never values. Memory is not a secret store. If a setting matters, record only that it exists (for example: "OPENAI_API_KEY is set in Doppler, project web, config dev"). If a credential does end up in memory, Sibyl Memory masks it every time memory is read, so it does not come back out. To erase it from disk, delete the memory (forgetting only archives it), then run `sibyl memory compact` in a terminal.
+
+The per-turn journal (every turn Hermes syncs, the pre-compress flush and delegation results)
+masks credential-looking values as `[redacted:<kind>:<last4>]` before storing them, always: no
+model chose to store that text. It is the only write path that changes stored text;
+`sibyl_remember` stores values as given. Every read (the prefetch block, `sibyl_search`,
+`sibyl_recall`, `sibyl_list`) returns credentials masked, because the client masks every read.
 
 ## Why "local-first"?
 
@@ -130,11 +140,11 @@ client = MemoryClient.local("/tmp/test-memory.db", tenant_id="test-user",
                             entitlement_gate=NullEntitlementGate())
 ```
 
-> **Privacy disclosure.** Your memory content never leaves the machine. The plugin talks to `api.sibyllabs.org` for these things only: activation (`sibyl init`); an account check-in that renews this computer's access (about once an hour on Free, about once a day on Pro) (account id, this computer's sign-in token, plugin version, OS family; no memory content); a size check when a free account nears its cap (account id, sign-in token, the database's byte size and the proposed delta); and, only if you opt in with `SIBYL_MEMORY_TELEMETRY=1` (off by default in Hermes since 0.6.0; the MCP server and CLI keep it on unless `SIBYL_MEMORY_TELEMETRY=0`), an aggregate count of memory operations. The size check and the count also carry this computer's signed access token (account id, tier, cap, device hash, account flags; no personal data).
+> **Privacy disclosure.** Your memory content never leaves the machine. The plugin talks to `api.sibyllabs.org` for these things only: activation (`sibyl init`); an account check-in that renews this computer's access (about once an hour on Free, about once a day on Pro) (account id, this computer's sign-in token, plugin version, OS family; no memory content); a size check when a free account nears its cap (account id, sign-in token, the byte size of the stored content and the proposed delta); and, only if you opt in with `SIBYL_MEMORY_TELEMETRY=1` (off by default in Hermes since 0.6.0; the MCP server and CLI keep it on unless `SIBYL_MEMORY_TELEMETRY=0`), an aggregate count of memory operations. The size check and the count also carry this computer's signed access token (account id, tier, cap, device hash, account flags; no personal data).
 
 ## Free tier
 
-- 5 MB local soft cap (with server-authoritative tier verification at the cap boundary)
+- 1.5 MB of stored memory content (search indexes do not count; deleting frees room; forgotten memories count until you run `sibyl memory purge` in a terminal), with server-authoritative tier verification at the cap boundary. Until January 15, 2027, Free accounts that existed before this release are held to 5 MB of stored content.
 - Single device
 - All five tiers (HOT/WARM/COLD/REFERENCE/ARCHIVE)
 - FTS5 full-text search across entities + state + reference + journal

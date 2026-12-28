@@ -98,8 +98,10 @@ def _count(db, table):
 
 def test_happy_path_all_pass_and_nothing_left(stub, tmp_path, monkeypatch):
     steps, db = _run(stub, tmp_path, monkeypatch=monkeypatch)
-    assert [s.name for s in steps] == ["start server", "list tools", "save test memory",
-        "recall test memory", "delete test memory", "verify nothing left behind"]
+    # W7 (2026-12-07): the integrity check of the store is the first step.
+    assert [s.name for s in steps] == ["memory store integrity", "start server", "list tools",
+        "save test memory", "recall test memory", "delete test memory",
+        "verify nothing left behind"]
     assert all(s.ok for s in steps), steps
     assert _count(db, "entities") == 0 and _count(db, "archived_entities") == 0
 
@@ -145,7 +147,8 @@ def test_no_account_message_and_skips(stub, tmp_path, monkeypatch):
 def test_server_that_cannot_start(tmp_path):
     steps = D.run_checks(server_cmd=["/nonexistent/server"], db_path=tmp_path / "m.db",
                          cred_path=tmp_path / "c.json")
-    assert len(steps) == 1 and not steps[0].ok
+    # W7: step 0 is the integrity check (no store yet: pass), then the failed start.
+    assert len(steps) == 2 and steps[0].ok and not steps[1].ok
 
 
 @pytest.mark.skipif(shutil.which("sibyl-memory-mcp") is None, reason="sibyl-memory-mcp not on PATH")
@@ -170,6 +173,6 @@ def test_cmd_doctor_json_and_exit_code(stub, tmp_path, monkeypatch, capsys):
     (tmp_path / "m").mkdir()
     assert D.run_doctor(ns) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True and len(out["steps"]) == 6
+    assert out["ok"] is True and len(out["steps"]) == 7  # W7: + integrity step
     monkeypatch.setenv("STUB_MODE", "noaccount")
     assert D.run_doctor(ns) == 1

@@ -21,7 +21,7 @@ from sibyl_memory_client.exceptions import TierGateError, devices_read_only_mess
 from sibyl_memory_client.lifecycle.entitled import decision_allows
 from sibyl_memory_client.testing import NullEntitlementGate, write_entitlement
 
-FIVE_MIB = 5 * 1024 * 1024
+FREE_CAP = 1_572_864  # R9 (2026-12-08): 1.5 binary megabytes of content
 
 
 # ---- the module -----------------------------------------------------------
@@ -56,9 +56,9 @@ def test_display_words():
 
 
 def test_soft_caps():
-    assert tiers.soft_cap("gold") == FIVE_MIB
-    assert tiers.soft_cap("free") == FIVE_MIB
-    assert tiers.soft_cap(None) == FIVE_MIB
+    assert tiers.soft_cap("gold") == FREE_CAP
+    assert tiers.soft_cap("free") == FREE_CAP
+    assert tiers.soft_cap(None) == FREE_CAP
     assert tiers.soft_cap("elite") is None
     assert tiers.soft_cap("pro") is None
     assert tiers.soft_cap("lifetime") is None
@@ -142,7 +142,7 @@ def test_capcheck_unknown_check_write_answer_without_cap_is_capped(tmp_path):
     gate = _gate(tmp_path, "free", check_fn=lambda *a, **k: {"ok": True, "tier": "gold"})
     gate._refresh_and_check(10)
     assert gate._server_uncapped_until is None
-    assert gate._cache.load().cap_bytes == FIVE_MIB
+    assert gate._cache.load().cap_bytes == FREE_CAP
 
 
 # ---- MemoryClient paid gate ----------------------------------------------
@@ -161,7 +161,7 @@ def test_memory_client_unknown_tier_is_free_and_says_so(tmp_path):
     assert "'gold'" in msg and "Free" in msg and "tier_unknown" in msg
     assert exc.value.current_tier == "gold"
     st = c.free_tier_status()
-    assert st["uncapped"] is False and st["soft_cap_bytes"] == FIVE_MIB
+    assert st["uncapped"] is False and st["soft_cap_bytes"] == FREE_CAP
 
 
 def test_memory_client_free_message_uses_the_display_word(tmp_path):

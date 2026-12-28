@@ -73,7 +73,7 @@ PREFIX = "SE1"
 MAX_TOKEN_BYTES = 4096
 # entitlement.json wraps a token of at most MAX_TOKEN_BYTES plus a handful of
 # numeric fields; nothing legitimate is larger than this. The file is read
-# with a bounded read, so a 5 MB file is rejected after MAX_STATE_BYTES + 1.
+# with a bounded read, so a multi-megabyte file is rejected after MAX_STATE_BYTES + 1.
 MAX_STATE_BYTES = 8192
 MAX_CREDENTIALS_BYTES = 65536
 MAX_RESPONSE_BYTES = 65536
@@ -1002,8 +1002,6 @@ class EntitlementGate:
             synced_ent: Entitlement | None = None
             st["last_attempt"] = now
             st["attempt_nonce"] = secrets.token_hex(8)
-            with self._mem_lock:
-                self._mem["last_attempt"] = max(self._mem.get("last_attempt", -math.inf), now)
             if outcome.status == "ok":
                 try:
                     ent = self._verify(outcome.token or "")
@@ -1043,7 +1041,18 @@ class EntitlementGate:
                 st["last_refresh_error"] = (outcome.code or "transient")[:64]
                 if outcome.retry_after:
                     st["retry_after_until"] = now + float(outcome.retry_after)
-            self._store.store(st)
+            try:
+                self._store.store(st)
+            finally:
+                # The in-memory attempt time lands only AFTER the state file
+                # holds this attempt's result (or failed to). Set earlier, a
+                # concurrent evaluation could read "attempted just now" next to
+                # a file with no token yet and lock setup_incomplete for the
+                # retry interval although the refresh had succeeded (flake in
+                # test_sibling_legacy_credentials_bootstrap_through_the_refresh).
+                with self._mem_lock:
+                    self._mem["last_attempt"] = max(self._mem.get("last_attempt", -math.inf),
+                                                    now)
             self._state_key = object()  # force a re-read on the next evaluation
             if synced_ent is not None:
                 # Shown-tier fix: the saved tier follows the pass (foreground and
@@ -1270,6 +1279,18 @@ class EntitlementGate:
         d = self.current()
         if d.state in ("fresh", "stale") and d.entitlement is not None:
             return d.entitlement.cap
+        return None
+
+    @property
+    def server_now(self) -> float | None:
+        """The gate's rollback-proof estimate of server time: the persisted
+        high-water mark of the local clock minus the bounded receipt skew
+        (``Decision.server_now``). A local clock moved back does not move it
+        back. None without a verified entitlement. The cap gate judges the
+        grace window and the tier cache's age by it (cap cutover 13.2)."""
+        d = self.current()
+        if d.entitlement is not None and d.server_now is not None:
+            return float(d.server_now)
         return None
 
     @property

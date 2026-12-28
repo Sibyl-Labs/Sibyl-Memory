@@ -298,8 +298,16 @@ def test_stale_rendering_under_a_current_marker_is_re_rendered(tmp_path):
                            {"text": "Glowny magazyn znajduje sie w Lodzi."})])
     c.storage.close()
     conn = sqlite3.connect(str(path))
-    conn.execute(f"UPDATE {SHADOW_TABLE} SET txt = ?",
-                 (shadow.fold_py('magazyn-glowny mag {"text": "Glowny magazyn"}'),))
+    # Since v7 (2026-12-07) the shadow keeps no text: the rendering comes from
+    # the search_shadow_src view. An old rendering under a current marker is
+    # therefore a view that renders the old (fold-only, unpadded) way.
+    conn.execute(f"DROP VIEW {shadow.SHADOW_VIEW}")
+    conn.execute(
+        f"CREATE VIEW {shadow.SHADOW_VIEW} AS SELECT m.id AS id, "
+        f"{shadow.fold_sql(shadow.raw_expr('entity', 'e.'))} AS txt, m.tier AS tier, "
+        f"m.k1 AS k1, m.k2 AS k2, m.tenant_id AS tenant_id FROM {shadow.SHADOW_MAP} m "
+        "JOIN entities e ON e.tenant_id = m.tenant_id AND e.category = m.k1 "
+        "AND e.name = m.k2")
     conn.execute(f"PRAGMA user_version = {_SHADOW_MARKER}")   # marker LIES
     conn.commit()
     conn.close()

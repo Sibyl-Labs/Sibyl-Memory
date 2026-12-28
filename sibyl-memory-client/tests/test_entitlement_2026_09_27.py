@@ -609,7 +609,11 @@ def test_every_public_memory_method_carries_track_op() -> None:
                "require_entitlement", "entitlement_notice", "adoption",
                    "adoption_notice",   # notice accessors: no storage access
                    "enable_lifecycle_counting",  # a flag on the client: no storage access
-                   "tier_for_display"}  # Shown-tier fix: reads the gate's tier, no storage access
+                   "tier_for_display",  # Shown-tier fix: reads the gate's tier, no storage access
+                   # Cap cutover 13.4: reads the tier cache and the usage counter
+                   # only (like free_tier_status); a notice probe is not an op.
+                   "cap_change_due",
+                   }
     import textwrap
     src = inspect.getsource(sibyl_memory_client.client.MemoryClient)
     cls = ast.parse(textwrap.dedent(src)).body[0]

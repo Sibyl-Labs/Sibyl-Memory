@@ -23,9 +23,10 @@ Sibyl Memory is the user's long-term memory, shared across sessions and agents. 
 
 ## What not to save
 
-- Secrets, keys, passwords or tokens. Never.
+- Secrets, keys, passwords or tokens. Never store a value. Keys live in a secret manager such as Doppler; store only the key's name and where it lives. Anything credential-shaped that does get stored is masked on every read.
 - Chatter, guesses or anything the user has not confirmed.
 - Content the user asked you to forget. Use `memory_forget` when they ask.
+- If the user pasted a key by mistake: it is already masked on every read. `memory_forget` archives an entry (it stays on disk). Erasing from disk is a delete, then `sibyl memory compact` in a terminal; `memory_delete_reference` deletes a reference.
 
 ## If a tool answers ACCOUNT_REQUIRED
 

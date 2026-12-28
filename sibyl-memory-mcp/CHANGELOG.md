@@ -4,13 +4,43 @@ All notable changes to `sibyl-memory-mcp` are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning follows
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-08
+
+Panel review release. Needs sibyl-memory-client 0.11.0 and sibyl-memory-hermes 0.6.2. Upgrade all
+Sibyl Memory packages together.
+
+### Security
+- Every read tool returns credentials masked (`[redacted:<kind>:<last4>]`), because the client
+  masks every read; a search hit that holds a credential has no snippet, a query that holds a
+  whole key finds nothing, and a fragment of a masked key never confirms a hit.
+- A write tool whose name, key or body looks like a credential stores it and adds a `note`:
+  keep keys in a secret manager (for example Doppler) and store only the key's name. The note
+  never includes the value. `memory_remember` says the same in its description.
 
 ### Added
+- Typed errors from the client: a damaged database maps to code `STORE_DAMAGED`, pointing at
+  `sibyl memory check`, and a search index rebuilt mid-call to `RETRY`.
+- The daily cap-change notice (until January 15, 2027, for a Free account that existed before this release
+  and holds more than 1.5 MB) rides the `notice` key of a successful result, after any account
+  notice, at most once a day across every agent on the computer. It ends with how to stop it
+  (`sibyl reminders cap off`).
+
+### Changed
+- `CAP_EXCEEDED` recovery: forgotten memories count until the user runs `sibyl memory purge` in
+  a terminal; this server cannot purge. Still 15 tools; `memory_forget` still archives.
+
+### Fixed
+- The release-train test compared dependency floors to full versions.
+- `server.json` (the MCP registry manifest) names this release; a test now ties it to the
+  package version.
+- The log-level test no longer depends on the width of the stderr stream.
+
+### Added (repo packaging)
 - Cursor plugin packaging at the repo root, so Grok Bot and Cursor can add Sibyl Memory from
   their directories: `.cursor-plugin/plugin.json`, `mcp.json` (starts this server with
   `uvx sibyl-memory-mcp`, no remote URL), a 1:1 logo in `assets/`, and a small
-  `skills/sibyl-memory` skill. No package code changed.
+  `skills/sibyl-memory` skill that tells the agent to keep keys in a secret manager and store
+  only the key's name. No package code changed.
 
 ## [0.4.2] - 2026-11-14
 

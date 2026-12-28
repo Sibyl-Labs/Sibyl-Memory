@@ -118,10 +118,11 @@ def test_no_harness_detected_exit_0_and_json_shape(tmp_path, capsys):
     rc, doc, _ = run(tmp_path, capsys, json_out=True)
     assert rc == 0
     assert doc["harnesses"] == [] and doc["ok"] is True and doc["server_ok"] is True
-    assert len(doc["steps"]) == 6
+    assert len(doc["steps"]) == 7  # W7: + integrity step
     for k in ("fix", "legacy_backups", "next", "human_action", "later"):
         assert k in doc
-    assert doc["next"] == "done" and doc["later"] == []
+    # W7 (2026-12-07): a store with no backup adds `later: sibyl memory backup`.
+    assert doc["next"] == "done" and doc["later"] == ["sibyl memory backup"]
 
 
 def test_bare_namespace_still_works(tmp_path, capsys, _isolated_path):
@@ -142,7 +143,7 @@ def test_existing_doctor_json_test_unaffected_by_claude_on_path(tmp_path, capsys
     (tmp_path / "m").mkdir()
     assert D.run_doctor(ns) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True and len(out["steps"]) == 6
+    assert out["ok"] is True and len(out["steps"]) == 7  # W7: + integrity step
     assert not marker.exists()
 
 
@@ -187,7 +188,8 @@ def test_cursor_missing_is_warning_exit_0_with_setup_hint(tmp_path, capsys):
     rc, doc, _ = run(tmp_path, capsys, json_out=True)
     c = by_name(doc, "cursor")[0]
     assert rc == 0 and c["status"] == "missing" and c["level"] == "warn"
-    assert c["hint"] == "sibyl setup cursor" and doc["later"] == ["sibyl setup cursor"]
+    assert c["hint"] == "sibyl setup cursor"
+    assert doc["later"] == ["sibyl setup cursor", "sibyl memory backup"]  # W7: no backup yet
     rc, _d, out = run(tmp_path, capsys)
     assert "Doctor: passed with warnings." in out
 
@@ -700,7 +702,8 @@ def test_missing_adds_later_line_not_next(tmp_path, capsys):
     D.run_doctor(_ns(tmp_path))
     h = assert_convention(capsys.readouterr().out)
     assert h["next"] == "done"
-    assert h["later"] == ["sibyl setup cursor", "sibyl setup deepseek"]
+    assert h["later"] == ["sibyl setup cursor", "sibyl setup deepseek",
+                          "sibyl memory backup"]  # W7: no backup yet
 
 
 def test_no_secret_shaped_values_in_output(tmp_path, capsys, monkeypatch):

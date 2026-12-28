@@ -4,6 +4,144 @@ All notable changes to `sibyl-memory-client` are recorded here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning
 follows [SemVer](https://semver.org/).
 
+## [0.11.0] - 2026-12-08
+
+Panel review release. Upgrade all Sibyl Memory packages together (client 0.11.0, cli 0.8.0,
+mcp 0.5.0, hermes 0.6.2, langgraph 0.3.1).
+
+### Security
+- Credentials never come back out of memory. Every public `MemoryClient` method returns through
+  one read gate (`redact.mask`): a value that looks like an API key (Anthropic, OpenAI, AWS,
+  GitHub, GitLab, npm, Hugging Face, Slack, Stripe, Google), a private key block, a JWT, a bearer
+  token or a labeled EVM private key reads back as `[redacted:<kind>:<last4>]`, also in
+  lowercased, slugged and space-split copies (`[redacted:<kind>]`). The stored bytes are not
+  changed. Masking runs on the whole stored value before any page, preview or snippet is cut, and
+  a search hit that holds a credential has no snippet. A bare `0x` plus 64 hex characters (a
+  transaction hash) is not touched. New `MemoryClient(mask_reads=False)` is for an application
+  that uses the store as its own key-value store and needs exact round trips; no plugin surface
+  passes it.
+- Masking runs once per returned string. `search` and `search_entities` mask each hit at their
+  own exit and are not walked a second time, the hit decoration masks only the title and link
+  summary it adds, and a write's returned entity is masked once. Same output, less work: one-word
+  search p50 11.7 ms to 7.6 ms on the round-4 drill store (0.10.0, which does not mask: 3.7 ms).
+- Search is not an oracle for a masked key. A query that itself holds a credential returns no
+  rows. A row that holds a credential is returned only when every query word is visible in its
+  masked text, so a fragment of a masked key never confirms a hit.
+- The self-learning pass reads masked journal events, so skill proposals, their evidence, the
+  summarizer prompt and an accepted `skill/<slug>` reference never carry a credential.
+- Writes store values as given. Only the Hermes per-turn journal masks credentials before
+  storing (sibyl-memory-hermes 0.6.2). `redact_text`, `redact_value` and `mask` are exported.
+- Erasing is delete, then `Storage.compact` (see Added); forgotten (archived) memories are erased
+  with `sibyl memory purge` (CLI 0.8.0), which deletes them and compacts. Read masking already
+  keeps a stored key from being read back, and keys belong in a secret manager such as Doppler
+  (memory stores key names only).
+
+### Fixed
+- Restore, the pre-upgrade snapshot, index repair, `sibyl doctor --fix` and
+  `sibyl memory check --rebuild-index` work on Pythons whose SQLite is built without URI
+  support (uv's standalone CPython 3.10, 3.11 and 3.13). The staging connection now opens with
+  URI support, so the backup is attached read-only (`mode=ro`) on every build, and it is checked
+  read-only before anything is copied.
+- `SIBYL_API_BASE` now moves the SDK's cap checks too, not only the CLI and sign-in. Production
+  stays the default; a base outside https `*.sibyllabs.org` and loopback keeps production, since
+  the call carries the session bearer.
+- The write that takes a Free store past 1.5 MB of stored content during the grace window reports
+  its size to the server once, so the account app no longer lags by up to 7 days. Writes before
+  and after it stay local.
+- A background account refresh can no longer leave a concurrent first write refused as "setup
+  incomplete" for a minute after it succeeded.
+- A search refused because the query looks like a credential says so ("Search refused: the query
+  looks like a credential."), the same on `search`, `search_entities` and `multi_record_search`,
+  instead of "no searchable terms".
+- The cap-change notice shows two decimals, the same figures as the account app ("free 0.51 MB",
+  was "0.6 MB").
+- The free plan's cap counts your stored content only (1.5 MB; search indexes and free pages do
+  not count) and deleting frees room at once. Forgotten (archived) memories still count until
+  `sibyl memory purge` (CLI 0.8.0) permanently deletes them. Until January 15, 2027 the client holds a Free
+  account the server keeps in the grace window (accounts that existed before this release) to
+  5 MB of stored content and warns once a day above 1.5 MB; from that date it applies 1.5 MB,
+  even when a server answers a larger free cap. An account created after the release is held to
+  1.5 MB from its first write. An archive reason keeps its first 200 characters (a longer one
+  is cut, not refused); forgetting with a reason longer than the memory's status adds stored
+  content, so at the cap it goes through the cap check like any write that grows the store
+  (forgetting with no reason always works). A journal `ts` must be an ISO-8601 timestamp of at
+  most 40 characters. A skill proposal counts only while it is pending: one that was
+  accepted, rejected or superseded (none of which can be deleted) no longer holds room.
+- A second store that 0.11.0 has not opened yet (another Hermes profile, the SDK default store)
+  is charged its stored content, counted read-only, not its file size, so the first write after
+  the upgrade is not refused by a large 0.10.0 file holding little content. That store is not
+  migrated or written by the count.
+- The cap check no longer opens a database connection per write: the store being written is
+  sized on its open connection and other stores from a cache that follows their files. Measured
+  through `MemoryClient.set_entity` (500 updates of 1 KB rows, median of three runs, p50 / p95):
+  200 entities 1.31 / 2.38 ms (0.10.0: 2.81 / 4.51 ms); 1,500 entities 1.33 / 2.34 ms (4.54 /
+  7.25 ms); 1,500 entities plus a Hermes store 1.34 / 2.36 ms (6.44 / 10.01 ms). Connections
+  opened per write: 0 (0.10.0: 1 and 2).
+- A search index created under a newer SQLite no longer blocks writes when the store is opened
+  under an older SQLite. It is rebuilt on open or on the first write (the write is retried once).
+- Updating or deleting a memory no longer scans the whole search index (3,000 entities: entity
+  update 4.85 ms to 0.71 ms, delete 4.63 ms to 0.20 ms, raw SQL p50).
+- Opening a store no longer changes the permissions of a directory the plugin did not create.
+- A write that does not grow your stored memory (an update to a shorter or equal body, in an
+  entity, a state document or a reference) is allowed over the free cap with no server call, as
+  deletes already were. Writes that add content are the only ones held.
+- The over-cap refusal says how much is stored, what the cap is, that nothing was deleted, and the
+  two ways forward: delete memories or `sibyl memory purge`, or upgrade (`sibyl upgrade`).
+- Offline, a recent cached plan answer is honored for 14 days by both the check before a write and
+  the check inside it (the second used 7 days, so a write the first allowed could be refused).
+
+### Changed
+- The trigram search index no longer keeps its own copy of every text: the store file is about
+  18 percent smaller after compaction. The same matches are returned; the order among results of
+  equal rank can change once at upgrade. Existing stores are converted on first open (about 1.5 s
+  for 3,000 entities).
+- The first open after the upgrade writes one backup of the store next to it
+  (`backups/store-<name>/`, label `pre-upgrade`), about the size of the store, replaced on the
+  next upgrade. It is skipped, with a logged note, when free disk is below twice the store size.
+- Upgrade all Sibyl Memory packages together. An older client can still read and write an
+  upgraded store, but its fallback search is much slower there.
+
+### Added
+- The free-cap grace window. `tiers.FREE_CAP_EFFECTIVE_AT` (January 15, 2027) is baked into this release.
+  Before it, a Free cap the server grants is honored up to `tiers.FREE_CAP_WINDOW_BYTES` (5 MB of
+  stored content); from it, 1.5 MB. Only the server decides who gets the window (accounts that
+  existed before this release): with no server answer the client holds 1.5 MB, and the window
+  never raises a cap the server did not grant. A cached answer carries the window only when the
+  server metered stored content for it (`cap_basis: "content"`) and never above the signed plan
+  token's cap; an older client's cached answer, or one stamped in the future, is held to 1.5 MB
+  and asked again. The date and the cache's age are judged by the local clock floored by the
+  plan gate's server clock (a persisted high-water mark), so a clock set back reopens neither.
+- The daily cap-change notice: an account in the window that holds more than 1.5 MB is told once a
+  day per computer, across the MCP server, Hermes, the Claude Code hook and CLI writes, how much
+  it holds, the date, and how much to free. Above 5 MB, where new writes are already held, the
+  line and the `sibyl status` row say they are held now. It does not follow `reminders: false` or
+  `quiet`; it ends with how to stop it (`sibyl reminders cap off`, which sets `"cap_notice": false`
+  in `lifecycle.json`). It shows while the server's window answer is at most 14 days old, the same
+  allowance offline writes get. `MemoryClient.cap_change_due()` and
+  `lifecycle.reminders.cap_change_line()`.
+- `MemoryClient.purge_archived(category=None, name=None)`: permanently deletes this tenant's
+  archived (forgotten) memories, all or one, in one transaction, and returns the rows and the cap
+  room freed. It touches nothing but archived rows and, when no active memory has the purged
+  name, that name's links; with an active memory of that name its links are left alone (a link
+  written about a forgotten copy keeps reading as stale). No cap check: it only frees room. The
+  terminal command is `sibyl memory purge`.
+- `Storage.compact` erases what was deleted: before its VACUUM it rewrites every search index
+  from the rows that exist (`Storage.scrub_fts`; FTS5 `optimize` alone can keep a deleted row's
+  words as tombstones), and after it truncates the WAL. Delete a memory, then compact, and no
+  byte of its text is left in the database or WAL files. The result keeps its keys and adds
+  `indexes_scrubbed` and `wal_truncated` (false while another process holds the store open).
+  `secure_delete` is on for every connection.
+- `check_store`, `backup_store`, `list_backups`, `restore_store`, `repair_indexes`,
+  `Storage.compact` and `Storage.rebuild_indexes`. Backups live in the store's own folder
+  (`<store dir>/backups/store-<file name>/`, 0700, files 0600), so two stores in one directory
+  never see each other's backups. Restore never copies a backup's schema: it reloads the plugin's
+  own tables into a fresh store and copies that into place in one step, and a failed write (a
+  full disk) leaves the live store as it was. `check_store` tells a damaged search index
+  (`damage: "index"`, rebuilt from your memories by `repair_indexes`) from damaged data
+  (`damage: "data"`, restored from a backup). A damaged database raises `StoreCorruptError`.
+- Schema v7 (additive): `sibyl_memory_usage`, journal delete and update index
+  triggers, `search_shadow_map` and the `search_shadow_src` view.
+
 ## [0.10.0] - 2026-10-31
 
 One release: the skill-signals line, the shipped 0.9.0 family fixes it was built beside, the graph line (tiered retrieval and relations) and the release merge items below.
