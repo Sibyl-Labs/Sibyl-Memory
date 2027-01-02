@@ -74,6 +74,7 @@ def test_porter_answer_survives_on_the_default_path_too(
     assert want in _keys(multi_record_search(c, query, limit=10))
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_show_me_the_queries_abstains_on_the_default_path_on_every_build(tmp_path):
     """CHARACTERIZATION, not a regression. multi_record hard-abstains because
     'show' is content-shaped with df 0 (N1), so the third ORDER_CASE returns []

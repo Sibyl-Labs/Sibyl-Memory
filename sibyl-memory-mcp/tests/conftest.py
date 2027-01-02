@@ -123,3 +123,21 @@ def pytest_sessionfinish(session, exitstatus):
 def _free_cap_window_closed(monkeypatch):
     from sibyl_memory_client import tiers as _cap_tiers
     monkeypatch.setattr(_cap_tiers, "FREE_CAP_EFFECTIVE_AT", 0)
+
+
+@pytest.fixture(autouse=True)
+def _full_hit_shape(request, monkeypatch):
+    """Tests written for the full memory_search hit keep it; the ones about the
+    default (lean) hit say so with the `lean_hits` marker."""
+    if request.node.get_closest_marker("lean_hits") is None:
+        monkeypatch.setenv("SIBYL_MEMORY_SEARCH_LEAN", "0")
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "lean_hits: use the default memory_search hit shape")
+
+
+@pytest.fixture
+def refuse_long_questions(monkeypatch):
+    """The behavior before 0.12.0: a query that misses returns nothing."""
+    monkeypatch.setenv("SIBYL_MEMORY_CLOSEST", "0")

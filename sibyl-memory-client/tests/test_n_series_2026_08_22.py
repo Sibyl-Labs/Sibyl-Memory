@@ -15,6 +15,7 @@ unaffected by this patch; this file covers only what 0.6.1 left open.
 """
 from __future__ import annotations
 
+import pytest
 from sibyl_memory_client import MemoryClient
 from sibyl_memory_client.multi_record import multi_record_search
 
@@ -110,6 +111,7 @@ def test_n5_ignore_policy_preserves_pre_n5_behaviour(tmp_path, monkeypatch):
 # N1' — diagnostics channel (the ratio-abstention fix was rejected on evidence)
 # --------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_n1prime_diagnostics_names_the_blocking_token(tmp_path):
     c = MemoryClient.local(tmp_path / "n1p.db", tenant_id="t1")
     # deliberately omit 'wynosi' (the connecting verb) from the stored text —

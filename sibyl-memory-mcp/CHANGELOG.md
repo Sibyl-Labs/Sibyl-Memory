@@ -4,6 +4,48 @@ All notable changes to `sibyl-memory-mcp` are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning follows
 [SemVer](https://semver.org/).
 
+## [0.6.0] - 2027-01-01
+
+Needs sibyl-memory-client 0.12.0 and sibyl-memory-hermes 0.6.3. Upgrade all Sibyl Memory packages
+together.
+
+### Changed
+- `memory_search` accepts a two-letter name ("JY"), and the record a query names shows the start of
+  every field when it is too long to show whole, so its role is in the first response.
+- `memory_search` hits are shorter, so an agent can read 30 for the context 10 used to cost:
+  `category` and `name` (what `memory_recall` takes), how the record begins (more of it when
+  there are few hits), the matching passage, its full length and the names of linked records.
+  State, reference and journal hits keep their time, and journal hits show more of their text.
+  `SIBYL_MEMORY_SEARCH_LEAN=0` restores the full shape.
+- The `memory_search` description is about a third of its old length and teaches how to find a
+  record: search the question's own words, read every hit, open the ones that could fit
+  (`memory_recall(category, name)`, `memory_get_reference(key)` for a reference hit,
+  `memory_get_state(key)` for a state hit), check them against every detail, then search with
+  other words. When nothing fits, the agent says it is not in memory and asks for more context.
+
+### Security
+- Text that imitates the opening words of the untrusted-data markers (`[UNTRUSTED MEMORY CONTEXT`)
+  is removed from field names too, with any spacing between the words, also when the rest of
+  the marker is in another field. A sentence that quotes the marker without closing it
+  keeps the rest of its text. Two field names that become the same name this way are both
+  kept: the second is numbered (`[redacted-marker] (2)`).
+- `memory_get_state` returns its `key` with marker imitations removed, as `memory_get_reference`
+  does. A key changed this way is not the key that opens the record; the caller holds the one
+  it passed. `memory_search` echoes its `query` the same way; the search reads the query as
+  passed. Not changed: a NOT_FOUND answer returns the `key` as passed.
+
+### Fixed
+- `memory_search` answers a query that holds a NUL character or half a surrogate pair (echoed as
+  "?") instead of returning an error.
+
+### Added
+- `SIBYL_MEMORY_SEARCH_BODY_CHARS` sets the most of each document `memory_search` returns
+  (100 to 1,500 characters, default 1,500). The default shape shows less when there are many
+  hits: 7,000 characters shared among them (700 each for ten), and never under 200 per hit (500
+  for every hit when the result holds a journal event), whatever the setting. The setting alone decides with
+  `SIBYL_MEMORY_SEARCH_LEAN=0`.
+- `memory_search` with `tiers` that match nothing answers from every tier, with a `note`.
+
 ## [0.5.0] - 2026-12-08
 
 Panel review release. Needs sibyl-memory-client 0.11.0 and sibyl-memory-hermes 0.6.2. Upgrade all

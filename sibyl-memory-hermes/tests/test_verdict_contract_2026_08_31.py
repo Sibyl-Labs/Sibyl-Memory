@@ -14,6 +14,7 @@ tests close.
 """
 from __future__ import annotations
 
+import pytest
 import ast
 import inspect
 import json
@@ -53,6 +54,7 @@ def test_search_multi_record_carries_a_verdict_with_no_kwarg(tmp_path):
     assert hits.verdict.tokens
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_no_empty_provider_result_lacks_a_cause(tmp_path):
     p = _provider(tmp_path)
     _seed(p)

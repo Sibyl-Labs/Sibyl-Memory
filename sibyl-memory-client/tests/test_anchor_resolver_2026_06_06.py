@@ -10,6 +10,7 @@ Three changes under test:
   2. MemoryClient.search_entities(category=...) anchor filter.
   3. MemoryClient.search() cross-tier rank tiebreaker (content before journal).
 """
+import pytest
 from sibyl_memory_client import MemoryClient
 from sibyl_memory_client.multi_record import multi_record_search
 
@@ -56,6 +57,7 @@ def test_anchor_first_full_recall_zero_pollution_at_scale(tmp_path):
     assert pollution == 0, f"cross-cluster pollution leaked: {pollution} hits"
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_abstention_preserved(tmp_path):
     c = MemoryClient.local(tmp_path / "ab.db", tenant_id="scale")
     _build_corpus(c, 20)

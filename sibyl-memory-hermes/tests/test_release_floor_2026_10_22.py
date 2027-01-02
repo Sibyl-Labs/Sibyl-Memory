@@ -19,9 +19,9 @@ def _ver(text: str, pat: str) -> tuple[int, ...]:
 def test_client_floor_is_the_train_release():
     mine = (ROOT / "sibyl-memory-hermes" / "pyproject.toml").read_text()
     client = (ROOT / "sibyl-memory-client" / "pyproject.toml").read_text()
-    assert _ver(mine, r'^version = "([0-9.]+)"') == (0, 6, 2)
+    assert _ver(mine, r'^version = "([0-9.]+)"') == (0, 6, 3)
     assert (_ver(mine, r'"sibyl-memory-client>=([0-9.]+)"')
-            == _ver(client, r'^version = "([0-9.]+)"') == (0, 11, 0))
+            == _ver(client, r'^version = "([0-9.]+)"') == (0, 12, 0))
 
 
 def test_provider_imports_against_the_floor_client_tree():
@@ -40,4 +40,4 @@ def test_cli_and_mcp_require_this_hermes():
     # removed redaction surface.
     for pkg in ("sibyl-memory-cli", "sibyl-memory-mcp"):
         text = (ROOT / pkg / "pyproject.toml").read_text()
-        assert _ver(text, r'"sibyl-memory-hermes>=([0-9.]+)"') == (0, 6, 2), pkg
+        assert _ver(text, r'"sibyl-memory-hermes>=([0-9.]+)"') == (0, 6, 3), pkg

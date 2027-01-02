@@ -398,6 +398,10 @@ def gated_verdict(gate: GateCause, gates: GateCounters, **kw) -> Verdict:
     return Verdict(code=VerdictCode.GATED, gate=gate, gates=gates, **kw)
 
 
+def ranked_fallback_verdict(missing, **kw) -> Verdict:
+    return Verdict(code=VerdictCode.RANKED_FALLBACK, tokens=list(missing or []), **kw)
+
+
 # --- plain language ----------------------------------------------------------
 def explain(v: Verdict) -> str:
     """One sentence a human (or an agent) can act on, generated from the enum.
@@ -415,15 +419,14 @@ def explain(v: Verdict) -> str:
             # so "appears nowhere in this store" would be false.
             return (
                 f"Nothing was returned because the word {tok!r} appears nowhere in the "
-                f"entity or state tiers (scope={v.scope!r}), and an unsupported content "
-                f"word blocks the whole query. Drop {tok!r} and ask again, or search "
+                f"entity or state tiers (scope={v.scope!r}), and the rest of the query "
+                f"led to no record that can be shown. Drop {tok!r} and ask again, or search "
                 f"again with scope='all' to include documents and the journal."
             )
         return (
             f"Nothing was returned because the word {tok!r} appears nowhere in this "
-            f"store, and an unsupported content word blocks the whole query "
-            f"(this is the gate that makes made-up terms return nothing). "
-            f"Drop {tok!r} and ask again — the rest of the query is not the problem."
+            f"store, and the rest of the query led to no record that can be shown. "
+            f"Drop {tok!r} and ask again, or use other words."
         )
     if v.code is VerdictCode.NEGATION_ABSTAIN:
         toks = ", ".join(repr(t) for t in v.tokens[:MAX_TOKENS_REPORTED]) or "a negation"
@@ -463,10 +466,18 @@ def explain(v: Verdict) -> str:
                 "matched no rows. A genuine miss, not a blocked query — try "
                 "different or broader wording.")
     if v.code is VerdictCode.RANKED_FALLBACK:
-        best = v.gates.best_pre_gate_coverage
-        c = f"{best:.2f}" if best is not None else "n/a"
-        return (f"no row cleared the relevance gates; {v.ranked_appended or 0} ranked "
-                f"candidates were returned instead (best pre-gate coverage {c})")
+        from .multi_record import _NEGATED_RE, _NEGATION
+        neg = ", ".join(repr(x[:MAX_TOKEN_CHARS]) for x in v.dropped_function
+                        if x in _NEGATION or _NEGATED_RE.fullmatch(x))
+        none = ", ".join(repr(x[:MAX_TOKEN_CHARS]) for x in v.tokens[:MAX_TOKENS_REPORTED])
+        return ((f"These are the {v.ranked_appended} closest ranked candidates, "
+                 "not confirmed matches" if v.ranked_appended or not v.name_matches else
+                 "The query names what was returned, and nothing else in it was found")
+                + (f"; no {'record' if v.scope in (None, 'all') else 'entity or state record'} "
+                   f"holds {none}" if none else "")
+                + (f"; {neg} was ignored, so a record may say the opposite" if neg else "")
+                + ". Check that one answers the question. If none does, search with other "
+                  "words, then ask for more context.")
     return "No cause recorded."  # pragma: no cover - unreachable while the enum is closed
 
 

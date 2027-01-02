@@ -1202,8 +1202,7 @@ def _detect_correction_loop(signals: dict[str, Any], storage: Any, tenant_id: st
 
 
 def _signal_body(kind: str, events: list[dict[str, Any]], hints: dict[str, Any], title: str) -> str:
-    """The local-deterministic bodies of the two signal kinds (copy DRAFT,
-    JANUS reviews before 0.10 ships)."""
+    """The local-deterministic bodies of the two signal kinds."""
     lines = [f"# {title}", ""]
     n = len(events)
     if kind == "tool_sequence":

@@ -496,7 +496,7 @@ class SibylMemoryProvider:
                                 with every gate still armed. If a second, different
                                 token blocks the retry, drop that one too, then
                                 STOP — at most two retries. Two is where the
-                                rescue lives (16/16 on the customer's eval; 99 of
+                                rescue lives (16/16 in one evaluation; 99 of
                                 122 blocked-but-answerable questions on our own
                                 155-question set, 70 of them in the first retry)
                                 and it is the bound past which the loop stops

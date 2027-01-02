@@ -67,6 +67,7 @@ from .verdicts import (
     gated_verdict,
     negation_abstain_verdict,
     no_match_verdict,
+    ranked_fallback_verdict,
     refused_secret_verdict,
     stamp,
     store_is_empty,
@@ -323,6 +324,8 @@ DF0_ABSTAIN_POLICY = "any"
 _TERMINAL_Q = {"final", "resolved", "approved", "published", "closed", "sent",
                "emailed", "decision", "finalized"}
 
+#: negations the tokenizer does not keep whole ("wasn't" is read as "wasn")
+_NEGATED_RE = re.compile(r"\b(?:\w+n['\u2019]t|never|cannot)\b")
 _TERM_RE = re.compile(
     r'(?<!not )\b(final|finaliz\w*|resolved|approved|published|closed|sent|'
     r'emailed|decision|signed|bound)\b')
@@ -389,6 +392,17 @@ _TERM_FTS_QUERY = " OR ".join(
 ANCHOR_BAND = 2.0              # a term is an "anchor" if df <= ANCHOR_BAND * rarest-term df
 COVERAGE_THRESHOLD = 0.45      # hard coverage floor: drop candidates below this
 ANCHOR_HYBRID_HI = 0.65        # a non-anchor candidate is kept only if coverage >= this
+RANKED_LARGE_STORE_ROWS = 4_000
+# Up to that size a hit is left out when the query words it holds are under
+# this share of what the best-supplied hit holds, a word counting for nothing
+# once half the rows hold it. It compares WHICH words a hit holds, never its
+# length or how often it repeats them.
+RANKED_SMALL_STORE_FLOOR = 0.25
+RANKED_NEGATION_MIN_WORDS = 6  # a negated query this long is answered, not refused
+# A query that would come back empty (a word no record holds, a negation, or no
+# record holding enough of it) gets the closest records instead, when at least
+# half of its words are in the store.
+CLOSEST_FLOOR = 0.5            # a row holds at least this share of what the best row holds
 _PER_TOKEN_LIMIT = 200         # recall depth floor per token (K at N <= 4,000)
 
 # --- recall depth scales with the corpus (2.D D1, 2026-10-22) ----------------
@@ -594,7 +608,7 @@ def _merge_stage0(client, name_hits, rows, query: str, limit: int):
     hydrate = getattr(client, "_hydrate_hits", None)
     terms = list(dict.fromkeys(_significant_tokens(query)))
     if hydrate is not None:
-        hyd = hydrate([({k: v for k, v in h.items() if k != "match"}, terms)
+        hyd = hydrate([({k: v for k, v in h.items() if k not in ("match", "_in")}, terms)
                        for h in name_hits])
     else:
         hyd = [dict(h) for h in name_hits]
@@ -610,6 +624,11 @@ def _merge_stage0(client, name_hits, rows, query: str, limit: int):
             if not (isinstance(r, dict)
                     and (r.get("tier"), r.get("key"), r.get("category")) in seen)]
     return (named + text)[:max(int(limit), 0)]
+
+
+def _whole_name(h) -> bool:
+    """A stage-0 row whose name is the whole query (not a name inside it)."""
+    return h.get("match") == MATCH_NAME and "_in" not in h
 
 
 def _engine_token(folded: str, query: str) -> str:
@@ -637,16 +656,19 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     TIER-AWARE SEARCH (spec tiered-retrieval 2.C, R3)
     -------------------------------------------------
     Stage 0 (exact-name resolution) runs first: when the query IS an entity's
-    name (case-insensitive, ASCII fold), or ``<category>:<name>``, that entity
-    leads the result with ``match: "name"``, followed by up to three entities
+    name (case-insensitive, ASCII fold; spaces, hyphens and underscores are
+    one separator), or ``<category>:<name>``, or the whole key of a state or
+    reference document, that record leads the result with ``match: "name"``.
+    Then come records whose whole name is a run of words inside the query
+    ("who is JY"; also ``match: "name"``), then up to three entities
     whose NAME holds the query as a phrase (``match: "name_partial"``). Every
     other row is ``match: "text"`` and passed the gates exactly as before.
     Stage 0 never qualifies a row by body text, and it never overrides
     ABSTAINED_ON. NEGATION_ABSTAIN has one exception (operator decision,
-    2026-10-22): when the whole query is exactly an entity's name (or
+    2026-10-22): when the whole query is exactly a record's name (or
     ``<category>:<name>``), those ``match: "name"`` rows are returned and
-    nothing else, so "Not Invented Here" is reachable; a partial name or any
-    other negated query still abstains.
+    nothing else, so "Not Invented Here" is reachable; a partial name, a name
+    inside the query or any other negated query still abstains.
 
     ``scope="graph"`` runs the whole gated engine (recall, df, corpus count)
     over the entity + state tiers only; ``"all"`` (default) over all four.
@@ -725,15 +747,18 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     # ("The Who") has no significant token and would exit below with nothing.
     name_finder = getattr(client, "_name_matches", None)
     name_hits = name_finder(query) if name_finder is not None else []
-    # R2 at recall (P0, 2026-12-14): a row hidden for this query (it holds a
-    # credential and some query token is not visible in its masked rendering)
-    # is removed HERE, before it can be counted, scored, merged or blamed, and
-    # in stage 1 below through `_recall_visible`. Nothing downstream (df,
-    # coverage, gate counters, verdict code, the ranked fallback) can then
-    # tell such a row from one that never matched.
+    if scope_tiers is not None:
+        name_hits = [h for h in name_hits if h["tier"] in scope_tiers]
+    # R2 at recall (P0, 2026-12-14): a match inside a masked credential is
+    # removed before it can be counted, scored, merged or blamed: a named row
+    # HERE (its name must show the whole query, or the words of the query that
+    # are its name), and in stage 1 below, word by
+    # word, through `_recall_visible`. Nothing downstream (df, coverage, gate
+    # counters, verdict code, the ranked fallback) can then tell such a match
+    # from none. The row itself still answers for the words it does show.
     visible = getattr(client, "_visible_rows", None)
     if visible is not None and name_hits:
-        name_hits = visible(query, name_hits)
+        name_hits = [h for h in name_hits if visible(h.get("_in", query), [h])]
     tokens_total = 0
     tokens_scored = 0
     candidates = 0
@@ -770,24 +795,22 @@ def multi_record_search(client, query: str, *, limit: int = 10,
                                               VerdictCode.NEGATION_ABSTAIN):
             rows = _merge_stage0(client, name_hits, rows, query, limit)
         elif (verdict.code is VerdictCode.NEGATION_ABSTAIN
-              and any(h.get("match") == MATCH_NAME for h in name_hits)):
+              and any(_whole_name(h) for h in name_hits)):
             # Operator decision 2 (V1 panel, 2026-10-22): the query IS an
             # entity's name ("Not Invented Here", or `project:Not Invented
             # Here`), so the negation word is part of the name, not a negated
             # question. Only the exact `match: "name"` rows survive; partial
             # names and text rows still abstain with the rest of the query.
             rows = _merge_stage0(
-                client, [h for h in name_hits if h.get("match") == MATCH_NAME],
-                [], query, limit)
+                client, [h for h in name_hits if _whole_name(h)], [], query, limit)
         else:
             rows = [_tag_text(r) for r in rows]
         # R1/R2: the client's search exit gate (mask, drop the snippet of a row
-        # holding a credential, keep it only when every query token is
-        # visible). A zero made here reads exactly like a token nothing
+        # holding a credential, keep it only when it shows a query token). A zero made here reads exactly like a token nothing
         # supports, so it does not confirm a fragment of a masked key.
         gate = getattr(client, "_gate_hits", None)
         if gate is not None and rows:
-            rows, dropped = gate(query, rows)
+            rows, dropped = gate(query, rows, any_word=True)
             if dropped and not rows:
                 verdict = abstained_on_verdict(_engine_token(dropped[0], query))
                 verdict.gates = gates
@@ -849,13 +872,113 @@ def multi_record_search(client, query: str, *, limit: int = 10,
             diagnostics["verdict"] = v.as_dict()
         return out
 
+    def _best_ranked(words, df, tier_counts, want, floor, seeds=None, final=False):
+        """``_ranked_ids`` without the drafts a question about the final
+        version must not be answered with. Returns (rows read, rows kept)."""
+        from .client import _RANKED_WINDOW
+        need, final, under = want, terminal_q or final, False
+        if final:
+            want = max(want, _RANKED_WINDOW)
+        while True:
+            # the floor is a share of the best row that can be returned, so for
+            # a final-version question it is applied after the drafts are out
+            rows = client._ranked_ids(words, limit=want, df=df, total=corpus_n, tiers=scope_tiers,
+                                      gate=shown, tier_counts=tier_counts, seeds=seeds,
+                                      floor=0.0 if final else floor)
+            best, full = rows, len(rows) >= want
+            if final and rows:
+                # the first gate below, for these rows: a draft never answers a
+                # question about the final version
+                texts = client._load_rows(rows, prep_only=True)
+                drafts = {i for i, h in enumerate(rows)
+                          if (texts.get((h["tier"], h["_rid"])) or {}).get("prep")
+                          and _pure_prep(texts[(h["tier"], h["_rid"])]["prep"])}
+                best = [h for i, h in enumerate(rows) if i not in drafts]
+                if floor and best:
+                    # the first window is read for every limit, so the floor is the same
+                    least = max(h["_share"] for h in best[:_RANKED_WINDOW]) * floor
+                    low = {i for i, h in enumerate(rows) if i not in drafts and h["_share"] < least}
+                    under = bool(low) and need <= _RANKED_WINDOW
+                    rows = [h for i, h in enumerate(rows) if i not in low]
+                    best = [h for h in best if h["_share"] >= least]
+            # a draft left out makes room for the next row in the same order,
+            # so the result for a limit is the start of the result for a larger one
+            if len(best) >= need or not full or under:
+                return rows, best
+            want *= 4
+
+    def _refuse(verdict) -> SearchResults:
+        """The closest records, or a zero when the store holds too little of the query.
+
+        People describe a record in their own words, and some word of it is
+        often missing. A blank answer hides the records that hold the rest and
+        costs the agent a second search. These records are marked
+        ``match: "ranked"`` and the verdict says ``ranked_fallback``
+        and names the words no record holds.
+
+        R2: a word counts as held only by rows that visibly hold it."""
+        nonlocal ranked_n, tokens_scored, candidates, toks, name_hits, negation_dropped
+        from .client import _clamp_limit, _coarse
+        words = [t for t in original_toks if not _df0_droppable(t)]
+        want = _clamp_limit(limit)
+        negated = [t for t in uniq if t in _NEGATION]
+        negated += [w for w in _NEGATED_RE.findall(query.lower()) if w not in negated]
+        if len(words) < RANKED_NEGATION_MIN_WORDS and negated:
+            return _finish([], verdict)     # "not approved" is not answered with the approved one
+        if (recall_vis is None or want <= 0
+                or not _flags.on_default("SIBYL_MEMORY_CLOSEST")):
+            return _finish([], verdict)
+        if name_hits and (verdict.code is VerdictCode.GATED
+                          or any(_whole_name(h) for h in name_hits)):
+            return _finish([], verdict)     # an entity the query names answers, as before
+        by_tier = client._tier_counts(words, scope_tiers)
+        held: dict = {}
+        for t in words:
+            if any(by_tier[t].values()):
+                n, hidden = client._visible_count(t, scope_tiers, _PER_TOKEN_LIMIT, shown)
+                held[t] = _coarse(sum(by_tier[t].values()) - hidden) if n > _PER_TOKEN_LIMIT else n
+        known = [t for t in words if held.get(t)]
+        # a word held only as part of a longer one is not ranked on, and not missing
+        missing: list = []
+        named = [h for h in name_hits if "_in" in h]
+        for t in words if known or named else ():
+            if t not in known and not recall_vis(t, limit=1, gate=shown, **tier_kw)[1]:
+                missing.append(t)
+                if 2 * len(missing) > len(words):
+                    break
+        if not known or 2 * len(missing) > len(words):
+            if not named:
+                return _finish([], verdict)
+            # "JY phone number": JY, though no record holds "phone"
+            name_hits, ranked_n = named, len(named)
+            return _finish([], ranked_fallback_verdict(missing))
+        # "final" is a stopword, so terminal_q does not see it. "signed" and "bound"
+        # ask for a finished record in a short query; in a long one they are details.
+        final = bool(_TERMINAL_Q & set(re.findall(r"\w+", query.lower()))
+                     or len(words) < RANKED_NEGATION_MIN_WORDS and _TERM_RE.search(query.lower()))
+        rows, best = _best_ranked(known, {t: held[t] for t in known}, by_tier, want,
+                                  CLOSEST_FLOOR, final=final)
+        if not best:
+            return _finish([], verdict)
+        order = sorted(known, key=lambda t: (held[t], t))
+        hits = client._hydrate_hits([(h, order) for h in best[:want]])
+        for h in hits:
+            h["match"] = "ranked"
+        ranked_n, tokens_scored, candidates = len(hits), len(known), len(rows)
+        # a record named inside the query still leads the closest ones
+        toks, name_hits = known, named
+        dropped_function[:] = [t for t in uniq if _df0_droppable(t)]    # before the fan-out cut
+        dropped_function.extend(t for t in negated if t not in dropped_function)
+        negation_dropped = negated
+        return _finish(hits, ranked_fallback_verdict(missing))
+
     refuses = getattr(client, "_refuses", None)
     if refuses is not None and refuses(query):
         # R2: a query holding a credential is never answered (stage 0's name
         # hits included).
         name_hits = []
         return _finish([], refused_secret_verdict())
-    toks = _significant_tokens(query)
+    toks = _significant_tokens(query) if isinstance(query, str) else []
     original_toks: list = []
     if not toks:
         # No searchable term at all (too short, or all stopwords). Not a gate,
@@ -891,12 +1014,61 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     depth = recall_depth(corpus_n)
     recall_vis = getattr(client, "_recall_visible", None)
     recall = getattr(client, "_recall_token", None)
+    if recall_vis is not None:
+        from .client import _SearchGate
+        shown = _SearchGate()       # one per search, shared by its tokens
     cand: dict = {}
     df: dict = {}
     tier_kw = {} if scope_tiers is None else {"tiers": scope_tiers}
+    # RANKED ORDER (2026-12-29). Coverage counts a word for a row only if the
+    # row is in that word's top `depth`, so once a word matches more rows than
+    # that, right rows lose words they do hold. So when any word is cut off,
+    # the ORDER comes from one score over every match and every record type
+    # (`_ranked_ids`), and a word past the depth is only counted, not listed
+    # (which is also what made such searches slow). Abstention, negation and
+    # the visible-text rules below are untouched. A word the strict index does
+    # not hold is known, if at all, only to the shadow: those queries keep the
+    # coverage path.
+    #
+    # R2: whether a word is there, and whether more rows hold it than are
+    # listed for a word (`_PER_TOKEN_LIMIT`), is asked of the rows that
+    # visibly hold it (`_visible_count`), so a match inside a masked
+    # credential decides neither, however many rows hold the credential. A
+    # listed word is weighed by the rows that visibly hold it. A word that
+    # more than `_PER_TOKEN_LIMIT` rows visibly hold is counted in the index
+    # and the count rounded down (`_coarse`): hidden matches found while
+    # looking for those rows are taken off, any others are not.
+    counts: dict = {}
+    tier_counts: dict = {}
+    large = corpus_n > RANKED_LARGE_STORE_ROWS
+    ranked_order = (recall_vis is not None and len(toks) > 1 and corpus_n > depth
+                    and _flags.on_default("SIBYL_MEMORY_RANKED_ORDER"))
+    if ranked_order:
+        from .client import _RANKED_WINDOW, _clamp_limit, _coarse
+        # a word the index does not hold at all settles it with one row read per word
+        ranked_order = all(any(n.values()) or _df0_droppable(t)
+                           for t, n in client._tier_counts(toks, scope_tiers, cap=0).items())
+    if ranked_order:
+        tier_counts = client._tier_counts(toks, scope_tiers, cap=depth)
+        raw = {t: sum(n.values()) for t, n in tier_counts.items()}
+        seen = {t: client._visible_count(t, scope_tiers,
+                                         _PER_TOKEN_LIMIT if raw[t] > _PER_TOKEN_LIMIT else 0, shown)
+                if raw[t] else (0, 0) for t in toks}
+        common = [t for t in toks if raw[t] > depth]
+        ranked_order = bool(common) and all(seen[t][0] or _df0_droppable(t) for t in toks)
+    if ranked_order:
+        # in full, for the words the capped count stopped at; a word whose
+        # hidden matches bring it back within the depth is a listed word
+        tier_counts.update(client._tier_counts(common, scope_tiers))
+        counts = {t: sum(tier_counts[t].values()) - seen[t][1] for t in common}
+        counts = {t: n for t, n in counts.items() if n > depth}
+        ranked_order = bool(counts)
     for t in toks:
+        if t in counts:
+            df[t] = _coarse(counts[t])
+            continue
         if recall_vis is not None:
-            hits, df[t] = recall_vis(t, query, limit=depth, **tier_kw)
+            hits, df[t] = recall_vis(t, limit=depth, gate=shown, **tier_kw)
         elif recall is not None:
             hits, df[t] = recall(t, limit=depth, **tier_kw)
         else:
@@ -920,7 +1092,7 @@ def multi_record_search(client, query: str, *, limit: int = 10,
                 # as "nothing matched any of your words" when an earlier word may
                 # have matched several. Unknown and zero are different facts.
                 candidates = None
-                return _finish([], abstained_on_verdict(t))
+                return _refuse(abstained_on_verdict(t))
             continue  # accumulate no candidates for a droppable zero-df token
         cand_get = cand.get   # hot loop: up to K rows per token (2.D latency)
         for h in hits:
@@ -941,6 +1113,9 @@ def multi_record_search(client, query: str, *, limit: int = 10,
             if rank < e["best"]:
                 e["best"] = rank
 
+    listed = cand
+    if ranked_order:
+        cand = {}       # the gates below are not run: the listed rows seed the ranking
     if terminal_q and cand:
         # CORE-6/MH-3 + D1/D4: the prep/terminal gate is the FIRST gate, so on a
         # terminal query every candidate reaches it (keeping its place keeps the
@@ -1023,8 +1198,12 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     # handling either way, so this is a policy call, not a quality regression:
     # NEGATION_POLICY="abstain" makes the silent wrong answer loud (return [])
     # instead of quiet.
-    if negation_dropped and NEGATION_POLICY == "abstain":
-        return _finish([], negation_abstain_verdict(negation_dropped))
+    # A long question on a large store is a description, not a yes/no claim
+    # ("why does the runtime not switch ..."): it is ranked on its other words,
+    # and `dropped_function` still names the negation (2026-12-29).
+    if (negation_dropped and NEGATION_POLICY == "abstain"
+            and not (ranked_order and large and len(toks) >= RANKED_NEGATION_MIN_WORDS)):
+        return _refuse(negation_abstain_verdict(negation_dropped))
 
     # Clamped at zero (#27). A term seen in more records than the corpus count
     # knows about is a counting bug, never evidence AGAINST a candidate: a
@@ -1046,6 +1225,25 @@ def multi_record_search(client, query: str, *, limit: int = 10,
     min_df = min(df.values())
     anchor_cut = max(2, round(ANCHOR_BAND * min_df))
     anchor_terms = {t for t in toks if df[t] <= anchor_cut}
+
+    if ranked_order:
+        # The rows holding most of the listed (rarer) words are offered to the
+        # ranking by name: the index's own order can pass over a long row.
+        seeds = sorted((e for e in listed.values() if "_rid" in e["hit"]),
+                       key=lambda e: (-sum(idf.get(t, 0.0) for t in e["m"]), e["best"]))
+        seeds = [e["hit"] for e in seeds[:_RANKED_WINDOW]]
+        # a small store is not padded with rows that hold only its common words
+        floor = 0.0 if large else RANKED_SMALL_STORE_FLOOR
+        limit = _clamp_limit(limit)     # as search() does: a huge limit is not a full scan
+        rows, best = _best_ranked(toks, df, tier_counts, limit, floor, seeds)
+        candidates = len(rows)
+        for _draft in range(len(rows) - len(best)):
+            gates.record(GateCause.PREP_FILTER)
+        if rows and not best:
+            return _finish([], gated_verdict(GateCause.PREP_FILTER, gates))
+        words = sorted(toks, key=lambda t: (-idf[t], t))
+        return _finish(client._hydrate_hits([(h, words) for h in best[:limit]]),
+                       no_match_verdict())
 
     # THE THREE GATES. Each `continue` below used to discard a candidate with no
     # record that it had happened — three silent drops that reached the agent as
@@ -1125,5 +1323,7 @@ def multi_record_search(client, query: str, *, limit: int = 10,
             ranked_n = len(extra)
             result = list(result) + extra
     if not scored and dominant is not None:
+        if not result:
+            return _refuse(gated_verdict(dominant, gates))
         return _finish(result, gated_verdict(dominant, gates))
     return _finish(result, no_match_verdict())

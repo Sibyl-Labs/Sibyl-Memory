@@ -4,6 +4,24 @@ All notable changes to `sibyl-memory-hermes` are recorded here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning
 follows [SemVer](https://semver.org/).
 
+## [0.6.3] - 2027-01-01
+
+Needs sibyl-memory-client 0.12.0. Upgrade all Sibyl Memory packages together.
+
+### Security
+- Text that imitates the opening words of the untrusted-data markers (`[UNTRUSTED MEMORY CONTEXT`)
+  is removed from field names too, with any spacing between the words, also when the rest of
+  the marker is in another field. A sentence that quotes the marker without closing it keeps
+  the rest of its text. Two field names that become the same name this way are both kept: the
+  second is numbered (`[redacted-marker] (2)`).
+- The label of a prefetch line (`category/name`) and the rows of `sibyl_list` pass the same
+  marker removal as bodies. In 0.6.2 a stored name or category that imitated a marker came
+  through both unchanged. A name changed this way is no longer the stored name, so
+  `sibyl_recall` does not open the record under it. The MCP read tools treat such a name the
+  same way: the changed text is returned, with no second field that holds the original.
+- `SibylMemoryProvider.search(prefix=True)`: the `rank` of a hit is its place in the list, and
+  hits of different record types are merged by place, not by the index's score (client 0.12.0).
+
 ## [0.6.2] - 2026-12-08
 
 Panel review release. Requires `sibyl-memory-client>=0.11.0`.

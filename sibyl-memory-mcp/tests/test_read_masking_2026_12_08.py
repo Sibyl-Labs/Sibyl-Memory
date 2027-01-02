@@ -127,6 +127,7 @@ def test_window_probes_are_not_an_oracle_n2(legacy):
     h = legacy
     c = server._open_client()
     from sibyl_memory_client.client import _match_tokens
+    from sibyl_memory_client.multi_record import _df0_droppable
     from sibyl_memory_client.redact import mask
     import sqlite3
     con = sqlite3.connect(str(c.storage.db_path))
@@ -136,7 +137,6 @@ def test_window_probes_are_not_an_oracle_n2(legacy):
     con.close()
     visible = json.dumps(mask(rows), ensure_ascii=False).lower()   # what any read shows
     rng = random.Random(1208)
-    alnum = string.ascii_lowercase + string.digits
     checked = 0
     for k, s in LF.SAMPLES.items():
         last4 = re.sub(r"[^A-Za-z0-9]", "", s)[-4:]
@@ -149,13 +149,20 @@ def test_window_probes_are_not_an_oracle_n2(legacy):
                 continue
             if c._refuses(w):
                 continue          # refused whatever the store holds: not an oracle
-            twin = "".join(rng.choice(alnum) if ch.isalnum() else ch for ch in w)
-            if any(t in visible for t in _match_tokens(twin)):
+            # Words of the window that are visible text may find documents
+            # (client 2026-12-29); the hidden ones must change nothing, so the
+            # twin swaps only those, digit for digit and letter for letter.
+            twin = re.sub(r"[A-Za-z0-9]+", lambda m: m[0] if m[0].lower() in visible else "".join(
+                rng.choice(string.digits if ch.isdigit() else string.ascii_lowercase) for ch in m[0]), w)
+            if any(t in visible for t in set(_match_tokens(twin)) - set(toks)) or c._refuses(twin):
                 continue
+            if any(_df0_droppable(t) for t in toks if t not in visible):
+                continue          # a filler word ("pro") is dropped at zero matches, its twin is not
             err, text = _call("memory_search", {"query": w}, h)
             got = json.loads(text)
-            assert got["count"] == 0 if "count" in got else got["results"] == [], (k, w)
             err, text2 = _call("memory_search", {"query": twin}, h)
+            rows = [[(r["tier"], r["key"]) for r in x["results"]] for x in (got, json.loads(text2))]
+            assert rows[0] == rows[1], (k, w, twin)
             assert _shape(got["verdict"]) == _shape(json.loads(text2)["verdict"]), (k, w, twin)
             checked += 1
     assert checked > 200

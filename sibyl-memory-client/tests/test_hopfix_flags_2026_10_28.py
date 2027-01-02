@@ -100,6 +100,7 @@ def _run(c, q):
     return [(h["category"], h["key"], h.get("match")) for h in r], r.verdict.as_dict()
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_ranked_unset_is_the_s2_baseline(notes) -> None:
     rows, d = _run(notes, GATED_Q)
     assert rows == [] and d["code"] == "gated"
@@ -128,6 +129,7 @@ def test_ranked_appends_after_gated_rows_without_ranked_code(notes, monkeypatch)
     assert d["code"] == "ok" and d["ranked_appended"] == len(rows) - 1
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_ranked_min_tokens(notes, monkeypatch) -> None:
     monkeypatch.setenv("SIBYL_MEMORY_RANKED_FALLBACK", "1")
     rows, d = _run(notes, "finance kitchen")                    # 2 tokens < 3

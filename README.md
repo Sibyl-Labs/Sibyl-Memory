@@ -217,9 +217,9 @@ first they exit quietly, but they stay in your settings until you reinstall and 
 Privacy: the lifecycle reads your instruction files to measure and trim them locally; no file
 content and no conversation content ever leaves your machine.
 
-## Your store: credentials, erasing, backups (December 2026 release)
+## Your store: credentials, erasing, backups
 
-Client 0.11.0, cli 0.8.0, mcp 0.5.0, hermes 0.6.2 and langgraph 0.3.1 ship together; upgrade them
+Client 0.12.0, cli 0.8.1, mcp 0.6.0, hermes 0.6.3 and langgraph 0.3.1 ship together; upgrade them
 together (`sibyl update --apply`).
 
 - **Credentials.** Keys belong in a secret manager such as Doppler; memory stores key names only, never values. Memory is not a secret store. If a setting matters, record only that it exists (for example: "OPENAI_API_KEY is set in Doppler, project web, config dev"). If a credential does end up in memory, Sibyl Memory masks it every time memory is read, so it does not come back out. To erase it from disk, delete the memory (forgetting only archives it), then run `sibyl memory compact` in a terminal. Writes store values as given; only the Hermes

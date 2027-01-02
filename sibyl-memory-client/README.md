@@ -10,7 +10,7 @@ pip install sibyl-memory-client
 
 Sibyl Memory runs on Linux, macOS (Apple Silicon and Intel), and Windows through WSL2. Native Windows is not supported.
 
-**Upgrading.** The packages ship as one release train (client 0.11.0, mcp 0.5.0, hermes 0.6.2, cli 0.8.0, langgraph 0.3.1), and each one requires the client of its own release. Upgrade them together, never one alone:
+**Upgrading.** The packages ship as one release train (client 0.12.0, mcp 0.6.0, hermes 0.6.3, cli 0.8.1, langgraph 0.3.1). mcp, hermes and cli each require the client of this release; langgraph 0.3.1 runs on client 0.9.0 or later. Upgrade them together, never one alone:
 
 ```bash
 sibyl update --apply
@@ -151,11 +151,14 @@ lowercased, slugged or space-split copies of all of these.
 
 **What masking does not do:** it does not recognize unlabeled hex strings (a
 bare `0x` plus 64 hex characters is a transaction hash), passwords, database
-URLs or seed phrases. Search refuses a query that holds a whole key and never
-confirms a fragment of a masked key with a hit, but the statistics in a search
-verdict for a MIXED query (a visible word plus a hidden fragment) come from the
-raw index and are not equalized; closing that needs the indexes themselves to
-exclude credential text.
+URLs or seed phrases. Search returns a document
+that holds a key for the words it shows, with the key masked. It refuses a query
+that holds a whole key and does not confirm a fragment of a masked key with a hit: a record
+is judged on the text it shows, without the mask's own words and without the names of a hit's
+fields. Some counts still
+come from the raw index, which holds the credential: someone who can search the store and
+already guesses a whole word of the credential exactly may be able to confirm it from the
+order or the number of results. Masking limits accidental exposure; it is not access control.
 
 ## Backup, restore and integrity (0.11.0)
 
@@ -206,6 +209,9 @@ fallback search is much slower there.
 | `SIBYL_MEMORY_RECALL_SMALL_HUB_MAX` / `SIBYL_MEMORY_RECALL_SIBLING_CAP` | 60 / 60 | Largest hub whose other records are listed as siblings; most sibling rows in one result |
 | `SIBYL_MEMORY_RANKED_FALLBACK` | off | `1`: a search of 3+ significant words that comes back short is filled with ranked candidates (`match: "ranked"`, verdict `ranked_appended`). Tuning: `SIBYL_MEMORY_RANKED_MIN_TOKENS` (3), `SIBYL_MEMORY_RANKED_EXCLUDE_CATEGORIES` (comma list) |
 | `SIBYL_MEMORY_HOP_OWNERS` | off | `1`: a document's `links` summary lists its owning hubs first (with `doc_count`) plus `owners_total` |
+| `SIBYL_MEMORY_RANKED_ORDER` | on | `0`: a query word that matches more records than the search depth no longer switches `multi_record_search` to ranked order, and `search()` no longer fills a short result on a large store (the 0.11.0 behavior) |
+| `SIBYL_MEMORY_RANKED_NEAR` | on | `0`: in ranked order, query words that stand close together in a record do not count again |
+| `SIBYL_MEMORY_CLOSEST` | on | `0`: a query that misses returns nothing (the 0.11.0 behavior) instead of the closest records, marked `match: "ranked"` |
 
 ## Account required (0.9.0)
 

@@ -53,6 +53,8 @@ def _as_0_9_0(monkeypatch):
     monkeypatch.setattr(mr, "_TIER_PRIORITY", dict(_OLD_TIER))
     monkeypatch.setattr(client_mod, "_TIER_RANK", dict(_OLD_TIER))
     monkeypatch.setattr(verdicts_mod, "NEAR_FLOOR_BAND", -1.0)
+    # 0.12.0: a part-word hit's rank is its place, not the index's score
+    monkeypatch.setattr("sibyl_memory_client.shadow._hit_rank", lambda place, score: score)
 
 
 def _strip_hits(rows):
@@ -100,6 +102,7 @@ def small_store(tmp_path_factory):
     return c
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_small_store_is_byte_identical_to_0_9_0(small_store, monkeypatch):
     """With the D2 weights neutralised (1.0 = 0.9.0's `ORDER BY rank`), every
     multi_record result (rows, ranks, bodies), every verdict and every raw
@@ -120,6 +123,18 @@ def test_small_store_is_byte_identical_to_0_9_0(small_store, monkeypatch):
             rows, df = c._recall_token(t, limit=200)
             assert df < 200 and len(rows) == df, (q, t, df)
             assert sum(1 for r in rows if r["tier"] == "journal") < 50, (q, t)
+    # 0.12.0 reworded one explanation; the snapshot holds the old words
+    from sibyl_memory_client import verdicts
+    new = verdicts.explain
+
+    def old(v):
+        if v.code is not VerdictCode.ABSTAINED_ON:
+            return new(v)
+        return (f"Nothing was returned because the word {v.tokens[0]!r} appears nowhere in this "
+                f"store, and an unsupported content word blocks the whole query "
+                f"(this is the gate that makes made-up terms return nothing). "
+                f"Drop {v.tokens[0]!r} and ask again \u2014 the rest of the query is not the problem.")
+    monkeypatch.setattr(verdicts, "explain", old)
     mismatches = []
     for q, want in golden.items():
         res = multi_record_search(c, q, limit=10)
@@ -145,6 +160,7 @@ def test_small_store_is_byte_identical_to_0_9_0(small_store, monkeypatch):
     assert sum(1 for v in golden.values() if v["mrs_keys"]) >= 30
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_small_store_with_weights_on_still_matches_row_sets(small_store, monkeypatch):
     """With the real weights only ordering may move (name/key columns); the row
     SETS returned by multi_record are unchanged on the golden corpus (0.9.0
@@ -321,18 +337,24 @@ def test_large_store_df_is_true_count(large_store):
     assert len(rows) == recall_depth(mr._corpus_count(c))
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_large_store_planted_document_clears_the_floor_only_with_depth(
         large_store, monkeypatch):
     c, facts, _db = large_store
     q = " ".join(facts["target_tokens"])
     res = multi_record_search(c, q, limit=10)
     assert "doc/target" in [h["key"] for h in res], res.verdict.as_dict()
-    # at the old fixed depth the target falls outside most tokens' top-200
+    # at the old fixed depth the target falls outside most tokens' top-200;
+    # ranked order (2026-12-29) does not depend on the depth and still finds it
+    monkeypatch.setattr(mr, "RECALL_DEPTH_MAX", 200)
+    assert multi_record_search(c, q, limit=10)[0]["key"] == "doc/target"
+    monkeypatch.setenv("SIBYL_MEMORY_RANKED_ORDER", "0")
     monkeypatch.setattr(mr, "RECALL_DEPTH_MAX", 200)
     old = multi_record_search(c, q, limit=10)
     assert "doc/target" not in [h["key"] for h in old]
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_large_store_still_abstains_on_unsupported_token(large_store):
     c, facts, _db = large_store
     q = " ".join(facts["target_tokens"][:8]) + " " + facts["unsupported"]

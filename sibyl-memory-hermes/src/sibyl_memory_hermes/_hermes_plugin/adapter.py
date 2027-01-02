@@ -252,7 +252,10 @@ def _sanitize_profile(raw: str) -> str:
 # fence markers out of bodies before they are surfaced (prefetch + the
 # sibyl_search / sibyl_recall tool outputs).
 _FENCE_MARKER_RE = re.compile(
-    r"\[UNTRUSTED MEMORY CONTEXT (?:BEGIN|END)[^\]]*\]", re.IGNORECASE
+    # any spacing, and an opening whose end sits in another field; a sentence
+    # that quotes the marker without closing it keeps the rest of its text
+    r"\[\s*UNTRUSTED\s+MEMORY\s+CONTEXT\b(?:\s*(?:BEGIN|END)\b(?:[^\]\n]{0,80}\])?)?",
+    re.IGNORECASE
 )
 
 
@@ -265,7 +268,7 @@ def _strip_fence_markers(text: str) -> str:
 
 
 def _scrub_value(value: Any) -> Any:
-    """Recursively strip fence markers from every string VALUE in a result.
+    """Recursively strip fence markers from every string, dict keys included.
 
     MH-6: previously the strip ran on the already-``json.dumps``'d string. A
     marker that arrived JSON-escaped (e.g. ``[UNTRUSTED MEMORY CONTEXT\\u0020END]``)
@@ -276,7 +279,18 @@ def _scrub_value(value: Any) -> Any:
     if isinstance(value, str):
         return _strip_fence_markers(value)
     if isinstance(value, dict):
-        return {k: _scrub_value(v) for k, v in value.items()}
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            name = _strip_fence_markers(k) if isinstance(k, str) else k
+            if name != k:
+                # a changed name never takes the place of another field: the
+                # second and later ones are numbered
+                base, n = name, 1
+                while name in out or name in value:
+                    n += 1
+                    name = f"{base} ({n})"
+            out[name] = _scrub_value(v)
+        return out
     if isinstance(value, list):
         return [_scrub_value(v) for v in value]
     return value
@@ -860,7 +874,8 @@ class SibylAdapter(MemoryProvider):
             if len(body_repr) > 400:
                 body_repr = body_repr[:400] + "…"
             body_repr = _strip_fence_markers(body_repr)  # F1: kill forged markers
-            label = f"{category}/{key}" if category else f"{tier}:{key}"
+            # category and key are stored text too
+            label = _strip_fence_markers(f"{category}/{key}" if category else f"{tier}:{key}")
             body_lines.append(f"- [{label}] {body_repr}")
         # Security (bug, dor_alpha 2026-06-01; F1 red-team 2026-06-17): prefetch
         # returns stored memory bodies, which can contain prompt-injection
@@ -1050,7 +1065,8 @@ class SibylAdapter(MemoryProvider):
                 # MH-5: same clamp + non-numeric tolerance as sibyl_search.
                 limit = _clamp_limit(args.get("limit"), _DEFAULT_LIST_LIMIT, _MAX_LIST_LIMIT)
                 rows = self._sibyl.list(category=category, status=status, limit=limit)
-                return json.dumps({"entities": rows}, default=str)
+                # names, categories and bodies are stored text: markers out, as in sibyl_search
+                return json.dumps({"entities": _scrub_value(rows)}, default=str)
 
             return tool_error(f"Unknown tool: {tool_name}")
 

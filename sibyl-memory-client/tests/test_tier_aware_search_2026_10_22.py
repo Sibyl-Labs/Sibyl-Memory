@@ -129,14 +129,15 @@ def test_stage_0_is_tenant_scoped(tmp_path):
 
 
 def test_exact_name_probe_uses_the_lower_name_index(c):
-    """The real statement (and its category form) is a one-key index lookup,
-    never a tenant scan through entities_updated_at (measured 57 ms at 100k
-    rows when the SQL carried ORDER BY updated_at)."""
+    """The real statement (and its category form) is a key lookup per way of
+    writing the name, never a tenant scan through entities_updated_at
+    (measured 57 ms at 100k rows when the SQL carried ORDER BY updated_at)."""
+    names = ("maya patel", "maya-patel", "maya_patel")
     with c.storage.connection() as conn:
         for sql, args in (
-                (client_mod._NAME_EXACT_SQL + " LIMIT ?", ("t1", "maya patel", 200)),
-                (client_mod._NAME_EXACT_SQL + " AND lower(category) = ? LIMIT ?",
-                 ("t1", "maya patel", "person", 200))):
+                (client_mod._NAME_EXACT_SQL + " IN (?,?,?) LIMIT ?", ("t1", *names, 200)),
+                (client_mod._NAME_EXACT_SQL + " IN (?,?,?) AND lower(category) = ? LIMIT ?",
+                 ("t1", *names, "person", 200))):
             plan = " ".join(str(tuple(r)) for r in conn.execute(
                 "EXPLAIN QUERY PLAN " + sql, args))
             assert "entities_tenant_lname" in plan, plan
@@ -152,6 +153,7 @@ def test_exact_name_orders_newest_first_then_category(tmp_path):
     assert got[0] == "alpha" and sorted(got) == ["alpha", "mid", "zeta"]
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_abstention_wins_over_a_name_match(tmp_path):
     cl = _client(tmp_path)
     cl.set_entity("deal", "Not Approved Deal", {"status": "open"})
@@ -212,6 +214,7 @@ def test_scope_graph_excludes_reference_and_journal(c):
     assert graph.verdict.tiers_hit["reference"] == graph.verdict.tiers_hit["journal"] == 0
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_scope_graph_still_abstains(c):
     res = multi_record_search(c, "redwood zqxvwyk", limit=5, scope="graph")
     assert res == [] and res.verdict.code is VerdictCode.ABSTAINED_ON
@@ -374,6 +377,7 @@ def test_raw_search_stays_link_free(c):
 # ----------------------------------------------------------------------
 # Verdict fields
 # ----------------------------------------------------------------------
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_verdict_additive_fields(c):
     res = multi_record_search(c, "maya patel", limit=10)
     v = res.verdict.as_dict()

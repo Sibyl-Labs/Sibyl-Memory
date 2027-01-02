@@ -12,7 +12,7 @@ pip install sibyl-memory-mcp
 
 Sibyl Memory runs on Linux, macOS (Apple Silicon and Intel), and Windows through WSL2. Native Windows is not supported.
 
-**Upgrading.** The packages ship as one release train (client 0.11.0, mcp 0.5.0, hermes 0.6.2, cli 0.8.0, langgraph 0.3.1), and each one requires the client of its own release. Upgrade them together, never one alone:
+**Upgrading.** The packages ship as one release train (client 0.12.0, mcp 0.6.0, hermes 0.6.3, cli 0.8.1, langgraph 0.3.1). mcp, hermes and cli each require the client of this release; langgraph 0.3.1 runs on client 0.9.0 or later. Upgrade them together, never one alone:
 
 ```bash
 sibyl update --apply
@@ -217,6 +217,11 @@ telling the agent to keep keys in a secret manager and store only the key's name
 | `SIBYL_MEMORY_RECALL_SMALL_HUB_MAX` / `SIBYL_MEMORY_RECALL_SIBLING_CAP` | 60 / 60 | Largest hub whose other records are listed as siblings; most sibling rows in one result |
 | `SIBYL_MEMORY_RANKED_FALLBACK` | off | `1`: a search of 3+ significant words that comes back short is filled with ranked candidates (`match: "ranked"`, verdict `ranked_appended`). Tuning: `SIBYL_MEMORY_RANKED_MIN_TOKENS` (3), `SIBYL_MEMORY_RANKED_EXCLUDE_CATEGORIES` (comma list) |
 | `SIBYL_MEMORY_HOP_OWNERS` | off | `1`: a document's `links` summary lists its owning hubs first (with `doc_count`) plus `owners_total` |
+| `SIBYL_MEMORY_RANKED_ORDER` | on | `0`: a query word that matches more records than the search depth no longer switches `multi_record_search` to ranked order, and `search()` no longer fills a short result on a large store (the 0.11.0 behavior) |
+| `SIBYL_MEMORY_RANKED_NEAR` | on | `0`: in ranked order, query words that stand close together in a record do not count again |
+| `SIBYL_MEMORY_CLOSEST` | on | `0`: a query that misses returns nothing (the 0.11.0 behavior) instead of the closest records, marked `match: "ranked"` |
+| `SIBYL_MEMORY_SEARCH_LEAN` | on | `0`: `memory_search` returns the full hit shape (`tier`, `key`, `rank`, `ts`, link details) instead of the short one |
+| `SIBYL_MEMORY_SEARCH_BODY_CHARS` | 1500 | Most characters of each record in a `memory_search` hit (100 to 1,500). The short shape shows less when there are many hits (7,000 shared, at least 200 each, 500 each when the result holds a journal event) |
 | `SIBYL_MEMORY_INSTRUCTIONS` | on | `0` leaves out the short server-level instructions in the `initialize` result |
 | `FASTMCP_LOG_LEVEL` | `WARNING` | The MCP SDK log level on stderr (`INFO` shows each request) |
 

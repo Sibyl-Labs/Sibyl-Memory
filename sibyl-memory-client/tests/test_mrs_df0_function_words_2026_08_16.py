@@ -11,6 +11,7 @@ zero-df tokens still hard-abstain (the injection / "rejected" contract is intact
 """
 from __future__ import annotations
 
+import pytest
 from sibyl_memory_client import MemoryClient
 from sibyl_memory_client.multi_record import multi_record_search, _df0_droppable
 
@@ -112,6 +113,7 @@ def test_dropped_function_word_does_not_pollute(tmp_path):
         assert "co0007" in (h.get("body") or {}).get("text", ""), "leaked a non-anchor record"
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_content_shaped_zero_df_still_abstains(tmp_path):
     """The pinned abstention contract: a content-shaped zero-df term collapses the
     whole query to [] (injection / 'rejected' class), even alongside a function
@@ -147,6 +149,7 @@ def test_df0_droppable_inflected_function_words_true():
         assert _df0_droppable(tok) is True, tok
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_short_absent_proper_noun_abstains(tmp_path):
     """Pinned regression for P0/P1: an ABSENT short proper-noun/code as the
     query's discriminator collapses the query to [] instead of returning a

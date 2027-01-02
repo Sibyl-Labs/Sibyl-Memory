@@ -21,7 +21,7 @@ Sibyl Memory runs on Linux, macOS (Apple Silicon and Intel), and Windows through
 
 **Hermes plugin catalog (listing pending).** The `hermes-catalog/` folder of this repo is the catalog package (the same adapter, byte for byte). Once Sibyl is listed in the catalog, `hermes plugins install sibyl` will load it and install `sibyl-memory-hermes` and `sibyl-memory-client` into Hermes' environment; then run `sibyl init` and `sibyl setup hermes` as below. Until then, install with pip as above.
 
-**Upgrading.** The packages ship as one release train (client 0.11.0, mcp 0.5.0, hermes 0.6.2, cli 0.8.0, langgraph 0.3.1), and each one requires the client of its own release. Upgrade them together, never one alone:
+**Upgrading.** The packages ship as one release train (client 0.12.0, mcp 0.6.0, hermes 0.6.3, cli 0.8.1, langgraph 0.3.1). mcp, hermes and cli each require the client of this release; langgraph 0.3.1 runs on client 0.9.0 or later. Upgrade them together, never one alone:
 
 ```bash
 sibyl update --apply

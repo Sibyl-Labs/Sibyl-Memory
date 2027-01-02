@@ -117,6 +117,7 @@ def test_injection_token_abstains_at_tool_boundary(wired):
     assert out["results"] == []
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_content_shaped_absence_abstains(wired):
     mcp, shared = wired
     _seed(shared)

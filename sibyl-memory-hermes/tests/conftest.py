@@ -115,3 +115,9 @@ def pytest_sessionfinish(session, exitstatus):
 def _free_cap_window_closed(monkeypatch):
     from sibyl_memory_client import tiers as _cap_tiers
     monkeypatch.setattr(_cap_tiers, "FREE_CAP_EFFECTIVE_AT", 0)
+
+
+@pytest.fixture
+def refuse_long_questions(monkeypatch):
+    """The behavior before 0.12.0: a query that misses returns nothing."""
+    monkeypatch.setenv("SIBYL_MEMORY_CLOSEST", "0")

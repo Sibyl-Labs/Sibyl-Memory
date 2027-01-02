@@ -656,7 +656,13 @@ def _coerce_body(body: Any) -> Any:
 # predict the closing marker. The MCP server returned RAW bodies with none of
 # this — the unpatched twin. This block ports both layers.
 _FENCE_MARKER_RE = re.compile(
-    r"\[UNTRUSTED MEMORY CONTEXT (?:BEGIN|END)[^\]]*\]", re.IGNORECASE
+    # Any spacing, and an opening whose end sits in another field: the opening
+    # words are always removed, which alone keeps a stored text from opening
+    # or closing the real marker. What follows BEGIN or END goes with them
+    # only up to a "]" close by on the same line, so a sentence that quotes
+    # the marker without closing it keeps the rest of its text.
+    r"\[\s*UNTRUSTED\s+MEMORY\s+CONTEXT\b(?:\s*(?:BEGIN|END)\b(?:[^\]\n]{0,80}\])?)?",
+    re.IGNORECASE
 )
 
 # MH-2: per-hit body cap (mirror adapter._SEARCH_HIT_BODY_MAX) + a total output
@@ -698,10 +704,10 @@ _NOTICE_RESERVE = 1_000
 _NOTICE_RESERVE_TOKENS = 300
 _RECALL_BODY_MAX = 1_000_000         # recall: full but bounded (DoS backstop)
 
-# MH-4: minimum query length for memory_search. Below this the FTS query is
-# noise and degenerates toward a corpus scan; return empty instead of running
-# it (mirrors the adapter's prefetch _MIN_QUERY_LEN guard, tuned for the
-# explicit-search tool).
+# MH-4: minimum query length for the raw `tiers` path of memory_search. Below
+# this the FTS query is noise and degenerates toward a corpus scan. The gated
+# search has no minimum: a two-letter query can be a record's name ("JY"), and
+# is looked up as a name only.
 _MIN_QUERY_LEN = 3
 
 
@@ -714,7 +720,7 @@ def _strip_fence_markers(text: str) -> str:
 
 
 def _scrub_value(value: Any) -> Any:
-    """Recursively strip fence markers from every string VALUE in a result.
+    """Recursively strip fence markers from every string, dict keys included.
 
     MH-6 (adapter parity, corrected): strip markers on the body/result values
     BEFORE serialization, not on the already-json.dumps'd string, so JSON
@@ -724,7 +730,18 @@ def _scrub_value(value: Any) -> Any:
     if isinstance(value, str):
         return _strip_fence_markers(value)
     if isinstance(value, dict):
-        return {k: _scrub_value(v) for k, v in value.items()}
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            name = _strip_fence_markers(k) if isinstance(k, str) else k
+            if name != k:
+                # a changed name never takes the place of another field: the
+                # second and later ones are numbered
+                base, n = name, 1
+                while name in out or name in value:
+                    n += 1
+                    name = f"{base} ({n})"
+            out[name] = _scrub_value(v)
+        return out
     if isinstance(value, list):
         return [_scrub_value(v) for v in value]
     return value
@@ -738,6 +755,28 @@ def _cap_field(value: Any, max_chars: int) -> tuple[Any, bool]:
     if len(rendered) > max_chars:
         return rendered[:max_chars] + "…", True
     return value, False
+
+
+def _cap_fields(body: dict[str, Any], max_chars: int) -> tuple[Any, bool]:
+    """The record a query names, when too long to show whole: the start of
+    every field, so what it is (role, status) is in the first response. Short
+    fields stay whole and leave their room to the long ones."""
+    def render(v: Any) -> str:
+        return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+    texts = {k: render(v) for k, v in body.items()}
+    room = max_chars - sum(len(str(k)) + 9 for k in texts)
+    left, each = len(texts), 0
+    for n in sorted(len(t) for t in texts.values()):
+        each = max(room // left, 0)
+        if n > each:
+            break
+        room, left = room - n, left - 1
+    while True:
+        cut = {k: body[k] if len(t) <= each else t[:each] + "…" for k, t in texts.items()}
+        if len(render(cut)) <= max_chars or each < 8:
+            # too many fields for even their names: the plain prefix
+            return _cap_field(cut, max_chars)[0], True
+        each = each * 4 // 5        # quotes inside a cut value take room when escaped
 
 
 def _cap_hit_body(hit: dict[str, Any], max_chars: int = _SEARCH_HIT_BODY_MAX) -> dict[str, Any]:
@@ -762,9 +801,62 @@ def _cap_hit_body(hit: dict[str, Any], max_chars: int = _SEARCH_HIT_BODY_MAX) ->
         if field in out:
             cap = min(max_chars, _SEARCH_HIT_SNIPPET_MAX) if field == "snippet" else max_chars
             out[field], t = _cap_field(out[field], cap)
+            if t and field == "body" and out.get("match") == "name" and isinstance(hit["body"], dict):
+                out[field], t = _cap_fields(hit["body"], max(max_chars, _search_body_max()))
             truncated = truncated or t
     if truncated:
         out["truncated"] = True
+    return out
+
+
+def _search_body_max() -> int:
+    """Body characters per memory_search hit; SIBYL_MEMORY_SEARCH_BODY_CHARS
+    overrides (clamped 100 to the 1,500 default cap)."""
+    try:
+        n = int(os.environ.get("SIBYL_MEMORY_SEARCH_BODY_CHARS", "") or _SEARCH_HIT_BODY_MAX)
+    except ValueError:
+        return _SEARCH_HIT_BODY_MAX
+    return max(100, min(n, _SEARCH_HIT_BODY_MAX))
+
+
+#: Body characters shared by the hits of a lean result: a few hits show most
+#: of each record, thirty show how each begins (never under 200 per hit).
+_LEAN_BODY_TOTAL = 7_000
+
+
+def _lean_body_max(hits: int, *, journal: bool = False) -> int:
+    # no tool opens a journal event: what the hit shows is all an agent can read
+    return max(500 if journal else 200, min(_search_body_max(), _LEAN_BODY_TOTAL // max(1, hits)))
+
+
+def _lean() -> bool:
+    return os.environ.get("SIBYL_MEMORY_SEARCH_LEAN", "1").strip() != "0"
+
+
+def _lean_hit(hit: Any) -> Any:
+    """One search hit in about half the text: what tells the agent whether to
+    open it (its beginning, the matching passage, its length, the nodes it is
+    linked to), without the fields only a program reads."""
+    if not isinstance(hit, dict):
+        return hit
+    # category + name are exactly what memory_recall takes
+    entity = hit.get("tier") in (None, "entity")
+    out = {"category": hit.get("category"), "name": hit.get("key")} if entity else {
+        "tier": hit["tier"], "key": hit.get("key")}
+    if hit.get("title"):
+        out["title"] = hit["title"]
+    if hit.get("match") not in (None, "text"):
+        out["match"] = hit["match"]
+    for k in ("body", "snippet", "chars") if entity else ("ts", "body", "snippet", "chars"):
+        if hit.get(k) not in (None, ""):
+            out[k] = hit[k]
+    names = []
+    for edge in ((hit.get("links") or {}).get("sample") or []):
+        node = edge.get("node") or {}
+        if node.get("key"):
+            names.append(f"{node.get('category') or node.get('tier')}:{node['key']}")
+    if names:
+        out["links"] = ", ".join(names[:4])
     return out
 
 
@@ -824,6 +916,7 @@ def _fits(envelope: dict[str, Any], key: str):
 
 def _bound_hits(results: list[dict[str, Any]], envelope: dict[str, Any] | None = None,
                 key: str = "results", *, snippet_only: bool = True,
+                body_max: int = _SEARCH_HIT_BODY_MAX,
                 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fence-scrub (MH-1), per-hit cap (MH-2) and hold one read result to the
     output budget (2026-10-22).
@@ -835,7 +928,7 @@ def _bound_hits(results: list[dict[str, Any]], envelope: dict[str, Any] | None =
     surfaces) shortens every body but never omits one. Returns (rows, info);
     info["truncated"] is the number of trailing rows dropped.
     """
-    capped = [_cap_hit_body(_scrub_value(h)) for h in results]
+    capped = [_cap_hit_body(_scrub_value(h), body_max) for h in results]
     return _output_budget.shape_hits(
         capped, _fits(envelope or {}, key),
         snippet_only=snippet_only)
@@ -1292,141 +1385,74 @@ def build_server() -> FastMCP:
     @_recorded
     def memory_search(query: str, limit: int = 10, tiers: str | None = None,
                       scope: str = "all", with_links: bool = True) -> dict[str, Any]:
-        """Full-text search across ALL Sibyl tiers (entities + state +
-        reference + journal).
+        """Search all of memory. Best match first. Search matches words, not meaning.
 
-        Each hit carries a `tier` tag so the agent knows where the match
-        came from.
+        HOW TO FIND IT
+        1. Start with the question itself, in its own words, with its dates,
+           places and numbers, limit 30.
+        2. Read every hit, not only the first ones: `body` is how the record
+           begins, `snippet` the passage that matched, `chars` its full length.
+           Open each hit that could fit: memory_recall(category, name);
+           for `tier: "reference"` memory_get_reference(key), for
+           `tier: "state"` memory_get_state(key).
+        3. Check the open record against every detail you were asked about.
+           Records can be very alike: one that fits only in part is the wrong
+           one, so keep looking.
+        4. Then search again with other names the author might have used, a few
+           words at a time. Change the words; do not add more. Do not guess
+           names you have not seen in the question or in a record.
+        5. For several records or a count, collect them all. `links` names
+           related records; memory_neighbors lists the rest.
+        6. Still nothing that fits? Say it is not in memory and ask for more
+           context.
 
-        READ TOP-DOWN. For a NAMED thing (a person, company, project, ticket)
-        whose category you do not know, call `memory_search(name,
-        scope="graph")` and take the hit with `match: "name"`: a query that IS
-        an entity's name (or `category:name`) puts that entity first. Then walk
-        its edges with `memory_neighbors`, and read a document in full with
-        `memory_get_reference`. For an open question, search the words the
-        author would have used and read each hit's `match`, `snippet`, `chars`
-        and `links` before searching again: the hub a hit links to holds its
-        siblings.
+        For a NAMED person, company, project or ticket, search its name with
+        `scope="graph"`: the hit with `match: "name"` is that record.
 
-        Every hit carries: `match` ("name" | "name_partial" | "text"),
-        `chars` (the full body length; `body` is capped at 1,500 chars),
-        `title` (a reference document's metadata.title, else null), and, with
-        `with_links` (default true), `links`: `{degree: {out, in},
-        by_relation: {relation: n}, sample: [{relation, direction, node, stale}],
-        hub?: true}` (one sample edge per relation, largest relation first,
-        at most five; `hub: true` above 500 edges in one direction; null on
-        journal hits, and null with `verdict.decoration_note` set if the edge
-        index could not be read). At equal relevance entity
-        and state rows rank ahead of reference documents, which rank ahead of
-        the journal.
+        `verdict.code: "ranked_fallback"`: only near matches. No searched record
+        holds the words in `verdict.tokens`.
 
-        OUTPUT BUDGET: one result is held to ~22,000 estimated tokens (so it
-        stays inline in the agent's context). When
-        the hits do not fit, a hit with a `snippet` shortens then drops its
-        body prefix first (`body_omitted: true`; `chars` still gives the full
-        length), then snippets shorten to 250 chars around the match, then
-        link `sample`s go (counts stay), and only then are trailing hits
-        dropped. The verdict then carries `degraded` (the steps taken) and
-        `truncated: n` (hits dropped) with a `hint`. limit 50 fits on typical
-        stores; for full text read one record with memory_recall /
-        memory_get_reference.
-
-        Query is sanitized as a single FTS5 phrase: column-filter syntax
-        (`name:foo`, `rowid:*`) is treated as literal text and cannot
-        break out into the FTS5 parser. Empty/invalid queries return [].
+        NO RESULTS: `verdict.code` says why, `verdict.explain` in words.
+        - abstained_on: a word is nowhere in memory, the rest found nothing.
+          Drop the word in `verdict.tokens[0]`, search again. Stop after two.
+        - negation_abstain: the query is negated. Ask the positive form.
+        - gated: records matched too weakly. Use words nearer the stored text.
+        - no_match: nothing matched. Try other words.
+        - empty_store: nothing is saved yet.
 
         Args:
-            query: Search terms. User input is sanitized before MATCH.
-            limit: Maximum results to return (default 10, max 50).
-            scope: "all" (default) searches every tier with every gate armed;
-                "graph" searches only entities + state (the fast "find the
-                hub" call), same gates. Not combinable with `tiers`.
-            with_links: attach each hit's edge summary (`links`), one batch
-                query for all hits (default true).
-            tiers: Optional comma-separated tier filter. Valid values:
-                "entity", "state", "reference", "journal". Example:
-                "entity,state" restricts to those two tiers and bypasses
-                the multi-record linker. Omit or pass null to search all
-                tiers with the multi-record linker active.
-
-        EVERY ZERO EXPLAINS ITSELF (verdict contract, 2026-08-31):
-            when `count` is 0 the response carries a `verdict` object naming
-            the one reason, so you never have to guess whether the store is
-            empty, your question was blocked, or nothing matched. Read
-            `verdict.code`, act on `verdict.recovery`, and use
-            `verdict.explain` if you need to tell a human:
-
-              abstained_on      ONE word in your query appears nowhere in this
-                                store, and an unsupported content word blocks
-                                the whole query. This is the precision gate that
-                                makes injection / made-up-term queries return
-                                nothing, so it is working as intended.
-                                RECOVERY — drop the word named in
-                                `verdict.tokens[0]` and call memory_search
-                                again with everything else unchanged. If a
-                                second, different word blocks the retry, drop
-                                that one too. **STOP AFTER TWO RETRIES.** Keep
-                                every gate armed; do NOT reach for `tiers` to
-                                escape the gate. Two is not arbitrary: it is
-                                where the rescue actually lives (measured 16/16
-                                on the customer's eval, and 99 of 122 blocked
-                                answerable questions on our own 155-question
-                                set, with 70 of those recovered in the FIRST
-                                retry), and it is the bound past which the loop
-                                stops recovering your question and starts
-                                answering a different, shorter one — strip
-                                enough words and any query decays into whatever
-                                fragment the store happens to support. The loop
-                                is YOURS to run: the server never retries on
-                                your behalf, because a silent server-side retry
-                                is indistinguishable from the silent zero this
-                                contract deletes.
-              negation_abstain  the query is negated and full-text search cannot
-                                honour a negation; answering would surface the
-                                record asserting the OPPOSITE.
-                                RECOVERY — ask the positive form and judge the
-                                answer yourself.
-              gated             rows WERE found and then dropped by a relevance
-                                gate (`verdict.gate`, with per-gate counts in
-                                `verdict.gate_drops` and how close the best row
-                                came in `verdict.best_pre_gate_coverage`).
-                                RECOVERY — use more of the exact stored wording,
-                                or search one distinctive term on its own.
-              empty_store       nothing has been written to this store yet.
-                                RECOVERY — write something first.
-              no_match          the query ran with every gate armed against a
-                                non-empty store and matched nothing. An honest
-                                miss. RECOVERY — broaden or rephrase.
-
-        On `tiers` (the linker bypass, and its price):
-            passing `tiers` calls client.search() directly. That path has no
-            abstention gate — and no injection precision gate either, which is
-            what the abstention gate IS. It is the right tool when you know the
-            tier you want and want the raw primitive's recall; it is the wrong
-            tool as a way to get around an `abstained_on` verdict, because it
-            buys those rows by turning off the check that makes unsupported
-            terms return nothing. Prefer the cause-scoped retry above; reach for
-            `tiers` deliberately, knowing the tradeoff.
+            query: Words to search for.
+            limit: Most results (default 10, max 50).
+            scope: "all" (default), or "graph" for entities and state only.
+            with_links: name each hit's related records (default true).
+            tiers: rarely needed. Comma-separated "entity", "state",
+                "reference", "journal". A bypass: no abstention gate. Not with
+                `scope`.
         """
         # v0.1.1: search spans all four searchable tiers (it was entities-only
         # before, which made the v0.3.0 "search across all tiers" claim untrue).
         try:
-            # MH-4: mirror the adapter's _MIN_QUERY_LEN guard. A 1-2 char query
-            # is noise (and degenerates to a full-corpus scan); return empty
-            # rather than search.
+            # MH-4: on the raw `tiers` path a 1-2 char query is noise (and
+            # degenerates to a full-corpus scan); return empty rather than search.
             # 0.3.0: the account gate answers first, even for the short-query
             # guard below that never reaches a gated client method.
             client = _open_client()
             client.require_entitlement("search")
-            if query is None or len(query.strip()) < _MIN_QUERY_LEN:
+            if isinstance(query, str):
+                # half a surrogate pair cannot be written back as JSON: it reads as "?"
+                query = query.encode("utf-8", "replace").decode("utf-8")
+            # the query is searched as passed and echoed with marker imitations removed
+            echo = _strip_fence_markers(query) if isinstance(query, str) else query
+            if query is None or len(query.strip()) < (_MIN_QUERY_LEN if tiers else 1):
                 # Even the guard's own zero names a cause. A `count: 0` with no
                 # verdict is the exact defect this contract closes, and a short
                 # query is the easiest place to reintroduce it.
                 short = no_match_verdict(tokens_total=0)
                 short.code = VerdictCode.NO_MATCH
-                return _with_notice(client, _fence({"ok": True, "query": query, "count": 0,
+                return _with_notice(client, _fence({"ok": True, "query": echo, "count": 0,
                                                     "results": [], "verdict": _verdict_block(short)}))
             safe_limit = min(max(limit, 1), 50)
+            tiers_note = ""
             if scope not in ("all", "graph"):
                 raise ValidationError("scope must be 'all' or 'graph'")
             if tiers and scope != "all":
@@ -1457,6 +1483,14 @@ def build_server() -> FastMCP:
                 results = refine_zero(
                     client,
                     client.search(query, limit=safe_limit, tiers=tier_tuple or None))
+                if not results and tier_tuple:
+                    # Nothing in the tiers asked for (often a tier this store
+                    # does not use): answer from all of them and say so.
+                    wider = client.search(query, limit=safe_limit)
+                    if wider:
+                        results, tiers_note = wider, (
+                            f"Nothing matched in tiers={','.join(tier_tuple)}; "
+                            "these results come from all tiers.")
                 if results:
                     # 2.C: the raw path stays gate-free; its hits gain the same
                     # additive fields (chars, title, links) in one batch.
@@ -1493,25 +1527,36 @@ def build_server() -> FastMCP:
             # 2026-10-22: measured as the whole wire result, against a verdict
             # placeholder as large as the final one (shaping keys included).
             verdict = getattr(results, "verdict", None) or no_match_verdict()
+            lean = _lean()
+            if lean:
+                results = [_lean_hit(h) for h in results]
             bounded, shaping = _bound_hits(
-                results, {"ok": True, "query": query, "count": len(results),
+                results, {"ok": True, "query": echo, "count": len(results),
                           "verdict": {**_verdict_block(verdict),
-                                      **_shaping_fields({}, placeholder=True)}})
+                                      **_shaping_fields({}, placeholder=True)}},
+                body_max=(_lean_body_max(len(results), journal=any(
+                    isinstance(h, dict) and h.get("tier") == "journal" for h in results))
+                    if lean else _search_body_max()))
             if len(bounded) != verdict.returned:
                 # The MH-2 output budget can drop rows the engine returned. The
                 # verdict must describe what the AGENT received, not what the
                 # engine produced, or `count` and `verdict.returned` disagree and
                 # the contract test that reads them is measuring a fiction.
                 verdict.returned = len(bounded)
-                verdict.tiers_hit = count_tiers(bounded)
+                verdict.tiers_hit = count_tiers(
+                    [{"tier": "entity", **r} for r in bounded] if lean else bounded)
                 if verdict.name_matches is not None:
                     # NOCTURNE 8: same rule for the stage-0 count.
                     verdict.name_matches = sum(
                         1 for r in bounded if isinstance(r, dict)
                         and r.get("match") in ("name", "name_partial"))
+                if verdict.ranked_appended is not None:
+                    verdict.ranked_appended = sum(
+                        1 for r in bounded if isinstance(r, dict) and r.get("match") == "ranked")
                 if not bounded and verdict.code is VerdictCode.OK:
                     verdict.code = VerdictCode.NO_MATCH
-            return _with_notice(client, _fence({"ok": True, "query": query, "count": len(bounded),
+            return _with_notice(client, _fence({"ok": True, "query": echo, "count": len(bounded),
+                                                **({"note": tiers_note} if tiers_note else {}),
                                                 "results": bounded,
                                                 "verdict": {**_verdict_block(verdict),
                                                             **_shaping_fields(shaping)}}))
@@ -1616,7 +1661,7 @@ def build_server() -> FastMCP:
             )
             return _with_notice(client, _fence({
                 "ok": True,
-                "key": key,
+                "key": _strip_fence_markers(key),   # as memory_get_reference returns it
                 "body": body.get("body"),
                 "updated_at": doc.get("updated_at"),
                 **({"truncated": True} if body.get("truncated") else {}),

@@ -1192,6 +1192,27 @@ class Storage:
             with self.connection() as conn:
                 conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
 
+    def more_rows_than(self, tables: tuple[str, ...], tenant_id: str, n: int) -> bool:
+        """Do these canonical tables hold more than ``n`` rows for a tenant
+        together? Stops at row ``n + 1``, so it costs the same on a store of any
+        size; ``count_rows`` reads every row and does not."""
+        left = n + 1
+        with self.connection() as conn:
+            for table in tables:
+                if table not in ("entities", "state_documents", "journal_events",
+                                 "reference_documents"):
+                    raise StorageError(
+                        f"more_rows_than: unknown table {table!r}",
+                        recovery="Pass one of the canonical memory tables.",
+                    )
+                left -= conn.execute(
+                    f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE tenant_id = ? LIMIT ?)",
+                    (tenant_id, left),
+                ).fetchone()[0]
+                if left <= 0:
+                    return True
+        return False
+
     def count_rows(self, table: str, tenant_id: str) -> int:
         """Return COUNT(*) for a tenant in one of the canonical tables.
 

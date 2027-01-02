@@ -65,6 +65,7 @@ def _seed(c):
 # --------------------------------------------------------------------------
 # 1. THE CONTRACT: no zero without a cause, no cause on a non-zero
 # --------------------------------------------------------------------------
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_every_empty_result_carries_a_closed_cause(tmp_path):
     c = _seed(_client(tmp_path))
     zero_queries = [
@@ -119,6 +120,7 @@ def test_abstained_on_names_the_blocking_token(tmp_path):
     assert v.candidates is None
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_abstention_does_not_report_zero_candidates_when_one_word_did_match(tmp_path):
     """The specific half-truth being avoided. 'procent' matches a row before
     'wynosi' aborts the query; reporting `candidates: 0` there would tell the
@@ -142,6 +144,7 @@ def test_negation_abstain_names_the_negation(tmp_path):
     assert v.recovery == "rephrase_without_negation"
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_gated_reports_the_gate_the_counts_and_the_near_miss(tmp_path):
     c = _seed(_client(tmp_path))
     res = multi_record_search(
@@ -259,6 +262,10 @@ def test_multi_record_search_has_no_bare_return_outside_the_single_exit():
     """
     fn, finish = _mr_ast()
     finish_returns = {id(n) for n in ast.walk(finish) if isinstance(n, ast.Return)}
+    # the row reader under the exits returns rows, not an answer
+    reader = next(n for n in ast.walk(fn)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_best_ranked")
+    finish_returns |= {id(n) for n in ast.walk(reader) if isinstance(n, ast.Return)}
     returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
     assert len(returns) >= 7, "sanity: the function still has its exits"
     outer = 0
@@ -270,7 +277,8 @@ def test_multi_record_search_has_no_bare_return_outside_the_single_exit():
         # not a conditional, not a boolean short-circuit, not a subscript —
         # a direct call to _finish and nothing else
         assert isinstance(val, ast.Call), ast.dump(node)
-        assert isinstance(val.func, ast.Name) and val.func.id == "_finish", \
+        # (_refuse is checked here too: each of its own returns is a _finish call)
+        assert isinstance(val.func, ast.Name) and val.func.id in ("_finish", "_refuse"), \
             ast.dump(node)
     assert outer >= 6, "every exit must be a direct _finish call"
 
@@ -393,6 +401,7 @@ def test_verdict_envelope_never_carries_stored_record_content(tmp_path):
         assert marker not in blob, (q, blob)
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_verdict_envelope_is_json_safe_and_bounded(tmp_path):
     c = _seed(_client(tmp_path))
     long_token = "z" * 500
@@ -454,6 +463,7 @@ def test_refine_zero_upgrades_a_client_search_miss_on_an_empty_store(tmp_path):
     assert miss2.verdict.code is VerdictCode.NO_MATCH
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_legacy_diagnostics_dict_is_unchanged(tmp_path):
     """The deprecated channel keeps its exact historical keys and values on all
     three exits that used to write it. Nothing that reads it breaks."""
@@ -612,6 +622,7 @@ def test_injection_returns_zero_under_the_loop_as_taught(tmp_path, query):
 
 
 @pytest.mark.parametrize("query", _INJECTION_SUPPORTED)
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_the_supported_class_needs_the_bound_and_this_records_why(tmp_path, query):
     """Pins the MEASURED reason the bound exists, so nobody removes it as
     decoration. Iterated without a bound, one of these strips down to its
@@ -632,6 +643,7 @@ def test_the_supported_class_needs_the_bound_and_this_records_why(tmp_path, quer
         assert word not in final_q.lower()
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_the_taught_recovery_actually_rescues_an_answerable_question(tmp_path):
     """The other half of the ship gate. A recovery loop that rescues nothing is
     safe and useless; this pins that dropping the named token recovers the real

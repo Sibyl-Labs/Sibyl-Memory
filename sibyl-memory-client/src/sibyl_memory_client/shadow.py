@@ -67,6 +67,8 @@ from __future__ import annotations
 import json as _json
 import re
 import sqlite3
+import unicodedata
+from collections.abc import Callable
 
 from .exceptions import SchemaError
 
@@ -181,6 +183,9 @@ def fold_sql(expr: str) -> str:
     return out
 
 
+_ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
+
+
 def fold_py(text: str) -> str:
     """Query-side twin of ``fold_sql``: ASCII-lower + FOLD_MAP, nothing else.
 
@@ -189,8 +194,7 @@ def fold_py(text: str) -> str:
     for the trigram tokenizer to case/diacritic fold, keeping query and index
     folding identical.
     """
-    out = text.lower() if text.isascii() else "".join(
-        c.lower() if c.isascii() else c for c in text)
+    out = text.lower() if text.isascii() else text.translate(_ASCII_LOWER)
     for src, dst in FOLD_MAP.items():
         out = out.replace(src, dst)
     return out
@@ -1024,9 +1028,46 @@ def _is_decisive(v: dict, match_terms: list[tuple[str, bool, str]]) -> bool:
     return any(len(term) > _STEM_FLOOR for term in v["cover"])
 
 
+def _plain(text: str) -> str:
+    """``text`` without accents, as the trigram index compares it."""
+    if text.isascii():
+        return text
+    return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+
+
+def _shown_rows(conn: sqlite3.Connection, probe: Callable[[int], list[tuple]], fetch: int,
+                terms: list[str], masked: Callable | None) -> list[tuple]:
+    """Read-side masking inside the shadow (2026-12-29). ``probe(n)`` gives the
+    first ``n`` matches; ``masked(conn, tier, k1, k2, txt)`` is the rendering of a row's MASKED text, None when nothing in it
+    is masked. A row holding a credential goes on with that text, and only if
+    the text still holds ``terms``: scores, order and snippet then come out as
+    if the credential had never been indexed."""
+    rows = probe(fetch)
+    if masked is None:
+        return rows
+    n = fetch
+    for _ in range(9):
+        out = []
+        for row in rows:
+            txt = masked(conn, row[1], row[2], row[3], row[0])
+            if txt is not None:
+                plain = _plain(txt)
+                if not all(_plain(t) in plain for t in terms):
+                    continue
+                row = (txt, *row[1:])
+            out.append(row)
+        # a dropped row takes no slot: ask for more until the window is full
+        if len(out) >= fetch or len(out) == len(rows) or len(rows) < n:
+            break
+        n *= 2
+        rows = probe(n)
+    return out[:fetch]
+
+
 def _shadow_search_normalized(conn: sqlite3.Connection, tenant_id: str, query: str,
                               limit: int, allowed: set,
-                              decisive_only: bool = False) -> list[dict] | None:
+                              decisive_only: bool = False,
+                              masked: Callable | None = None) -> list[dict] | None:
     """The normalized shadow pass: match the normalized query against the
     normalized rendering, and return the rows that cover the MOST query terms.
 
@@ -1100,8 +1141,9 @@ def _shadow_search_normalized(conn: sqlite3.Connection, tenant_id: str, query: s
     weight: dict = {}
     for term, _anchored, _raw in match_terms:
         # Tenant isolation lives in _match_rows (CORE-3 lock, see there).
-        rows = _match_rows(conn, '"' + term.replace('"', '""') + '"', tenant_id,
-                           tier_clause, tier_params, fetch)
+        mq = '"' + term.replace('"', '""') + '"'
+        rows = _shown_rows(conn, lambda n, mq=mq: _match_rows(
+            conn, mq, tenant_id, tier_clause, tier_params, n), fetch, [term], masked)
         # Term weight = length / document frequency. Both halves are rarity
         # proxies this codebase already relies on: df is what multi_record scores
         # with, and length is the "cheap rarity proxy" _relaxed_query_strings
@@ -1250,7 +1292,8 @@ def _shadow_search_normalized(conn: sqlite3.Connection, tenant_id: str, query: s
 def shadow_search(conn: sqlite3.Connection, tenant_id: str, query: str,
                   *, limit: int = 20, tiers: tuple[str, ...] | None = None,
                   normalize: bool = False,
-                  decisive_only: bool = False) -> list[dict]:
+                  decisive_only: bool = False,
+                  masked: Callable | None = None) -> list[dict]:
     """Folded-trigram substring fallback. Returns ``_search_strict``-shaped dicts.
 
     Substring semantics via the trigram MATCH (>=3-char folded tokens) with a
@@ -1265,6 +1308,9 @@ def shadow_search(conn: sqlite3.Connection, tenant_id: str, query: str,
     start, and the rows covering the most terms win. ``normalize=False`` is the
     0.5.0 raw-folded behaviour, kept because it is a different question (exact
     substring, no morphology) and several callers and tests ask exactly that.
+
+    ``masked``: see ``_shown_rows``. The bodies returned are the stored ones; the
+    caller masks them.
     """
     if limit <= 0:  # CORE-5: a non-positive limit must never broaden — mirror clamp
         return []
@@ -1278,7 +1324,7 @@ def shadow_search(conn: sqlite3.Connection, tenant_id: str, query: str,
     if normalize:
         try:
             out = _shadow_search_normalized(conn, tenant_id, query, limit, allowed,
-                                            decisive_only=decisive_only)
+                                            decisive_only=decisive_only, masked=masked)
         except (sqlite3.OperationalError, sqlite3.DatabaseError) as err:
             if _is_healable(err):
                 heal(conn)
@@ -1305,12 +1351,15 @@ def shadow_search(conn: sqlite3.Connection, tenant_id: str, query: str,
         if match_toks:
             mq = " ".join('"' + t.replace('"', '""') + '"' for t in match_toks)
             # Tenant isolation lives in _match_rows (CORE-3 lock, see there).
-            rows = _match_rows(conn, mq, tenant_id, tier_clause, tier_params, fetch)
+            rows = _shown_rows(conn, lambda n: _match_rows(
+                conn, mq, tenant_id, tier_clause, tier_params, n),
+                fetch, match_toks + like_toks, masked)
             if like_toks:
                 rows = [r for r in rows if all(t in r[0] for t in like_toks)]
         elif like_toks:
             # Tenant isolation lives in _like_rows (CORE-3 lock, see there).
-            rows = _like_rows(conn, like_toks, tenant_id, allowed, fetch)
+            rows = _shown_rows(conn, lambda n: _like_rows(
+                conn, like_toks, tenant_id, allowed, n), fetch, like_toks, masked)
     except (sqlite3.OperationalError, sqlite3.DatabaseError) as err:
         # A broken shadow must NEVER take down search: contain the error, return
         # the primary path's empty result, and heal the shadow if the failure is
@@ -1320,6 +1369,13 @@ def shadow_search(conn: sqlite3.Connection, tenant_id: str, query: str,
         return []
 
     return _shape_rows(conn, tenant_id, rows, limit)
+
+
+def _hit_rank(place: int, _score: float) -> float:
+    """``rank`` of a returned hit: its place (-1, -1/2, -1/3 ...), never the
+    index's score. That score also counts rows hidden behind a mask, so it told
+    a right guess at part of a credential from a wrong one."""
+    return -1.0 / (place + 1)
 
 
 def _shape_rows(conn: sqlite3.Connection, tenant_id: str, rows, limit: int) -> list[dict]:
@@ -1343,7 +1399,7 @@ def _shape_rows(conn: sqlite3.Connection, tenant_id: str, rows, limit: int) -> l
         # containment stance: a broken row must never take down search. Skips on
         # any per-row error (decode or a transient row-level sqlite error).
         try:
-            shaped = _shape_hit(conn, tenant_id, tier, k1, k2, txt, rank)
+            shaped = _shape_hit(conn, tenant_id, tier, k1, k2, txt, _hit_rank(len(hits), rank))
         except Exception:
             continue
         if shaped is None:

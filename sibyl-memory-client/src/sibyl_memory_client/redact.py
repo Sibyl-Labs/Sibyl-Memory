@@ -29,7 +29,8 @@ import dataclasses
 import re
 from typing import Any
 
-__all__ = ["redact_text", "redact_value", "mask_text", "mask", "mask_counts", "looks_secret"]
+__all__ = ["redact_text", "redact_value", "mask_text", "mask", "mask_counts", "looks_secret",
+           "may_mask"]
 
 _B = r"(?<![A-Za-z0-9])"
 # (kind, regex, group, case-sensitive hint literals; () = lowercase hints in _LOW_HINTS)
@@ -298,6 +299,98 @@ def mask_counts(obj: Any) -> tuple[Any, dict[str, int]]:
     """``mask`` plus what was masked (kinds and counts, never values)."""
     counts: dict[str, int] = {}
     return _walk(obj, counts, mask_text), counts
+
+
+def _strings(obj: Any, out: list) -> bool:
+    """Collect every string ``_walk`` would pass to its masker. False when the
+    answer needs the full walk: a dict key that arms the label probe, or a type
+    this does not know."""
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                if _LABEL.search(k):
+                    return False
+                out.append(k)
+            if not _strings(v, out):
+                return False
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            if not _strings(v, out):
+                return False
+    elif not (obj is None or isinstance(obj, (int, float))):
+        return False
+    return True
+
+
+def _rule(table: list, kind: str, start: str) -> str:
+    """The one rule of ``table`` with this kind whose pattern starts so."""
+    (p,) = [r[1].pattern for r in table if r[0] == kind and r[1].pattern.startswith(start)]
+    return p
+
+
+# ``may_mask`` runs each rule's own regex, except these: a slow or
+# Unicode-dependent rule is replaced by a form it cannot match without. Keyed by
+# the rule's pattern, so a new or edited rule falls back to its own regex. In
+# each, a literal comes first (``re`` jumps between literals; a leading ``\b`` or
+# group makes it try every position) and the text before it is checked behind.
+_KEY_BEHIND = "key(?:" + "|".join(
+    f"(?<={w}{sep}key)" for w in ("private", "secret", "priv") for sep in ("", "[ _-]")) + ")"
+_NEED_EXACT = {   # read on text.lower()
+    _rule(PATTERNS, "bearer", "(?i)"): re.compile("authorization"),
+    _rule(PATTERNS, "evm-key", "(?i)"): re.compile(_KEY_BEHIND),
+}
+_NEED_CANON = {
+    _rule(CANON_PATTERNS, "private-key", r"\bbegin"): re.compile(r"begin(?: [a-z0-9]+){0,4} private key"),
+    _rule(CANON_PATTERNS, "openai", r"\bsk [a-z0-9]"): re.compile(r"sk (?<![a-z0-9]sk )[a-z0-9]{32}"),
+    _rule(CANON_PATTERNS, "slack", r"\bxox"): re.compile(r"xox[abposr] "),
+    _rule(CANON_PATTERNS, "stripe", r"\b(?:sk|rk) live"): re.compile(r" live (?<=[sr]k live )[a-z0-9]{16}"),
+    _rule(CANON_PATTERNS, "bearer", r"\bauthorization"): re.compile("authorization {1,8}bearer "),
+    _rule(CANON_PATTERNS, "evm-key", r"\b(?:private"): re.compile(_KEY_BEHIND + r"[a-z0-9]{0,24}(?: [a-z0-9]+){0,3}? +(?:0x)?[a-f0-9]{16}"),
+}
+# (?i) also matches these for i and s, and str.lower() does not fold them back
+_ODD_CASE = ("\u0130", "\u0131", "\u017f")
+# _CANON on UTF-8 bytes (one C loop): non-ASCII becomes \x01, outside every class
+_CANON_BYTES = bytes([0] + [ord(_CANON[i]) for i in range(1, 128)] + [1] * 128)
+
+
+def may_mask(obj: Any) -> bool:
+    """False only when ``mask_counts(obj)`` masks nothing. Not a heuristic: it
+    asks the masker's own rules, once over all strings of ``obj`` joined by
+    newlines instead of once per string (about 20 per stored row).
+
+    Why it cannot miss: a rule that matches inside one string matches at the
+    same place in the joined text, because every rule only asks its neighbours
+    not to be letters, digits, ``_`` or ``-``, which a newline is not (a
+    canonical newline is a space). Joining, and the forms above, can only add
+    matches, and those just cost the caller the full mask.
+    ``test_search_speed_2026_12_29`` fuzzes this against ``mask_counts``."""
+    parts: list[str] = []
+    if not _strings(obj, parts):
+        return True
+    text = "\n".join(parts)
+    if "PRIVATE KEY" in text and _PEM_BEGIN.search(text):
+        return True
+    low = None
+    for kind, rx, _grp, hints in PATTERNS:
+        if hints:
+            if _hinted(text, hints) and rx.search(text):
+                return True
+            continue
+        if low is None:
+            low = text.lower()
+            odd = _hinted(text, _ODD_CASE)
+        if _hinted(low, _LOW_HINTS[kind]):
+            need = None if odd else _NEED_EXACT.get(rx.pattern)
+            if (rx.search(text) if need is None
+                    else need.search(low) and rx.search(text)):
+                return True
+    canon = text.encode("utf-8", "surrogatepass").translate(_CANON_BYTES).decode("ascii")
+    for _kind, rx, hints in CANON_PATTERNS:
+        if _hinted(canon, hints) and _NEED_CANON.get(rx.pattern, rx).search(canon):
+            return True
+    return False
 
 
 def looks_secret(text: Any) -> bool:

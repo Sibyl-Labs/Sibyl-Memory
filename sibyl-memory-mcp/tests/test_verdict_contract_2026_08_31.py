@@ -64,6 +64,7 @@ def _seed(c):
 # --------------------------------------------------------------------------
 # THE CONTRACT
 # --------------------------------------------------------------------------
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_no_zero_count_response_ships_without_a_cause(wired):
     mcp, c = wired
     _seed(c)
@@ -119,6 +120,7 @@ def test_abstention_verdict_names_the_token_to_drop(wired):
     assert v["abstained"] is True
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_gated_verdict_carries_the_gate_counts_and_the_near_miss(wired):
     mcp, c = wired
     _seed(c)

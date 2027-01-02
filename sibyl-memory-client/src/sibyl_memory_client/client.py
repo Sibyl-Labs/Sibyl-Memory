@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import re
 import logging
 import sqlite3
@@ -83,7 +84,7 @@ NAME_PARTIAL_MAX = 3
 NAME_PARTIAL_MAX_TOKENS = 8
 # The stage-0 equality probe (index entities_tenant_lname). CORE-3: tenant clause.
 _NAME_EXACT_SQL = ("SELECT rowid AS rid, name, category, updated_at FROM entities "
-                   "WHERE tenant_id = ? AND lower(name) = ?")
+                   "WHERE tenant_id = ? AND lower(name)")
 # Rows read for one exact name before ordering newest-first (names are unique
 # per category, so this bounds the categories that share one name).
 _NAME_EXACT_SCAN = 200
@@ -91,6 +92,18 @@ _NAME_EXACT_SCAN = 200
 HIT_LINK_SAMPLE = 5
 # `<category>:<name>`: an identifier-shaped prefix (no spaces) before the colon.
 _NAME_PREFIX_RE = re.compile(r"^\s*([\w.\-/]{1,128})\s*:\s*(\S.*)$", re.DOTALL)
+
+
+# Words of a query read for record names inside it ("who is JY").
+NAME_QUERY_WORDS = 16
+# Ordinary two-letter words: inside a longer query they never name a record.
+_SHORT_WORDS = frozenset(
+    "ah am an as at be by do go ha he hi if in is it me my no of oh ok on or so to up us we".split())
+
+
+def _name_forms(words: list[str]) -> set[str]:
+    """One name, written with spaces, hyphens or underscores."""
+    return {sep.join(words) for sep in (" ", "-", "_")}
 
 
 def _ascii_fold(text: str) -> str:
@@ -373,6 +386,123 @@ def _fts_query(
 # curated tiers (entity, state) first, then reference documents, then the
 # journal. multi_record._TIER_PRIORITY holds the same values (a test pins it).
 _TIER_RANK = {"entity": 0, "state": 0, "reference": 1, "journal": 2}
+#: Ranked order: rows of each record type read into the ranking in one pass:
+#: the largest result the MCP tool returns. It does not follow the limit, so
+#: the result for a small limit is the start of the result for a larger one.
+_RANKED_WINDOW = 50
+#: search() on a large store: how many rows past the depth a word may be in
+#: and still be asked whether that many rows hold it only inside a masked
+#: credential (``_ranked_fill``).
+_HIDDEN_ROWS_ASKED = 16
+#: Ranked order: the most that repetition, a short row, a match in the name and
+#: neighboring words together add to a word a row holds, as a multiple of the
+#: word's weight. At 2 a word held as strongly as can be counts three times a
+#: word merely held, so a row that lacks a word worth two thirds of the query
+#: never passes a row that holds every word.
+_STRENGTH_GAIN = 2.0
+#: The strength at which a word earns half of that gain. An average row
+#: holding the word once has strength 1.
+_STRENGTH_HALF = 2.0
+#: Per tier: base table, index table and the rank setting of its index.
+_RANK_TABLES = {
+    "entity": ("entities", "entities_fts", lambda: _entity_rank_cfg()),
+    "state": ("state_documents", "state_documents_fts", lambda: _keyed_rank_cfg()),
+    "reference": ("reference_documents", "reference_documents_fts", lambda: _keyed_rank_cfg()),
+    "journal": ("journal_events", "journal_events_fts", lambda: None),
+}
+
+
+def _coarse(n: int) -> int:
+    """``n`` rounded down to its two leading binary digits (1,000 -> 768).
+
+    A word past the recall depth is weighed on this figure: one row more or
+    less (a match inside a masked credential) moves it only at a step."""
+    if n < 4:
+        return max(0, n)
+    shift = n.bit_length() - 2
+    return (n >> shift) << shift
+
+
+def _word_weight(total: int, df: int) -> float:
+    """How much a word counts in ranked order: the rarer in the searched
+    store, the more. Never zero, so a query of common words is still ranked."""
+    return math.log(1.0 + (max(total - df, 0) + 0.5) / (df + 0.5))
+
+
+def _share_weight(total: int, df: int) -> float:
+    """A word's part in the small-store floor: as steep as the index's own
+    rarity factor, and nothing once half the rows hold the word."""
+    return max(0.0, math.log((total - df + 0.5) / (df + 0.5))) if df < total else 0.0
+
+
+def _row_score(weight: dict[str, float], held: dict[str, float], near: dict[str, int]) -> float:
+    """The ranked-order score of one row. Every word it holds counts its
+    weight once for being there. How strongly the row holds it (``held``: its
+    bm25 for that word as a multiple of an average row holding it once) and
+    each neighbor of the query it stands next to (``near``) add to that along
+    a curve that levels off at ``_STRENGTH_GAIN`` times the weight and is
+    halfway there at ``_STRENGTH_HALF``."""
+    score = 0.0
+    for t, strength in held.items():
+        x = max(strength, 0.0) + near.get(t, 0)
+        score += weight[t] * (1.0 + _STRENGTH_GAIN * x / (x + _STRENGTH_HALF))
+    return score
+
+
+def _rank_key(h: dict[str, Any]) -> tuple:
+    """Best score first; equal scores by record type, then by row, so the
+    same store always gives the same order."""
+    return (h["rank"], _TIER_RANK.get(h["tier"], 0), h["tier"], str(h["_rid"]))
+
+
+def _index_weight(rows: int, df: int) -> float:
+    """The rarity weight FTS5's bm25 gives a word found in ``df`` of ``rows``."""
+    return max(1e-6, math.log((rows - df + 0.5) / (df + 0.5))) if df < rows else 1e-6
+
+
+#: Per tier: index table, the column a snippet is cut from, and its name.
+_SNIPPET_COLS = {"entity": ("entities_fts", 2, "body"),
+                 "state": ("state_documents_fts", 1, "body"),
+                 "reference": ("reference_documents_fts", 1, "body"),
+                 "journal": ("journal_events_fts", 1, "payload")}
+#: The index's snippet() compares every match in a row with every other, so
+#: its work grows with the square of the matches. A text this short cannot
+#: hold enough of them to matter and is cut by snippet() unasked.
+_SNIPPET_SHORT_CHARS = 4096
+#: A longer text is cut by snippet() while it holds at most this many matches
+#: (about 15 ms of work); past that the snippet starts at the first match.
+_SNIPPET_MAX_MATCHES = 1000
+_MARK_OPEN, _MARK_CLOSE = "\x02", "\x03"
+
+
+def _snippet_sql(tier: str) -> str:
+    """The snippet columns of a hit query whose index table is aliased ``f``:
+    ``snip`` (NULL for a long text), ``long`` and the index row ``frid``."""
+    table, col, name = _SNIPPET_COLS[tier]
+    return (f"CASE WHEN length(f.{name}) <= {_SNIPPET_SHORT_CHARS} THEN "
+            f"snippet({table}, {col}, '[', ']', '...', {int(SNIPPET_TOKENS)}) END AS snip, "
+            f"length(f.{name}) > {_SNIPPET_SHORT_CHARS} AS long, f.rowid AS frid, ")
+
+
+def _cut_snippet(marked: str) -> str:
+    """About SNIPPET_TOKENS words around the first match of a text in which
+    the index marked every match, in snippet()'s form: '[match]', '...' where
+    text was left out."""
+    at = marked.find(_MARK_OPEN)
+    start = max(0, at - 240)
+    lead = marked[start:at].split(" ")
+    if start and len(lead) > 1:
+        lead = lead[1:]                 # the first piece may be half a word
+    lead = lead[-(SNIPPET_TOKENS // 4):]
+    start = at - len(" ".join(lead))
+    rest = marked[at:at + 64 * SNIPPET_TOKENS].split(" ")
+    kept = rest[:SNIPPET_TOKENS - len(lead) + 1]
+    text = " ".join(lead) + " ".join(kept)
+    if text.count(_MARK_OPEN) > text.count(_MARK_CLOSE):
+        text += _MARK_CLOSE             # cut inside a marked phrase
+    end = start + len(" ".join(lead)) + len(" ".join(kept))
+    text = text.replace(_MARK_OPEN, "[").replace(_MARK_CLOSE, "]")
+    return ("..." if start > 0 else "") + text + ("..." if end < len(marked) else "")
 
 
 def _load_sql(prep_only: bool) -> dict[str, str]:
@@ -439,9 +569,13 @@ def _ident(h: dict) -> tuple:
     return (h.get("tier"), h.get("key"), h.get("category"))
 
 
-def _vis_tokens(query: str) -> list[str]:
+def _vis_tokens(query: Any) -> list[str]:
+    """What a masked row must show to match ``query``: each word of the part
+    of the query the index reads (its first ``MAX_QUERY_CHARS`` characters)."""
     from .shadow import fold_py
-    return [fold_py(t) for t in _match_tokens(query)]
+    if not isinstance(query, str):
+        return []       # not a query: the index matches nothing for it either
+    return [fold_py(t) for t in _match_tokens(query[:MAX_QUERY_CHARS])]
 
 
 # Fields of a hit that are part of the stored record. rank, snippet and the
@@ -450,18 +584,115 @@ def _vis_tokens(query: str) -> list[str]:
 _HAY_FIELDS = ("tier", "key", "category", "body", "ts")
 
 
-def _mask_visible(hit: Any, toks: list[str]) -> tuple[Any, str | None]:
+class _SearchGate:
+    """What one search has already worked out about rows holding a credential.
+
+    ``rows``: ``(tier, rid) -> None`` (nothing masked) or ``(identity, masked
+    text, the same folded)``. A search asks about the same rows once per query
+    token and again on every refill; each stored row is read and masked once.
+    Lives as long as the search, never on the client."""
+    __slots__ = ("rows", "_shadow", "_db", "_indexed")
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple, tuple | None] = {}
+        self._shadow: dict[tuple, str | None] = {}
+        self._db: sqlite3.Connection | None = None
+        self._indexed: dict[str, int] = {}      # masked text -> its row in _db
+
+    def shows(self, tok: str, text: str, folded: str, *, word: bool = False) -> bool:
+        """Would ``tok`` (folded) match a row whose stored text were ``text``,
+        the MASKED text? As a substring, or as the word index matches it (the
+        same tokenizer: 'deploys' finds 'deploy', 'cafe' finds 'café').
+        ``folded`` is ``fold_py(text)``. ``word``: only as the word index
+        matches it (ranked order scores words, not parts of words)."""
+        if not word and tok in folded:
+            return True
+        return self.matches(_sanitize_fts5_query(tok), text)
+
+    def matches(self, match_q: str, text: str) -> bool:
+        """Would the word index match ``match_q`` in a row whose stored text
+        were ``text``?"""
+        if not match_q:
+            return False
+        if self._db is None:
+            self._db = sqlite3.connect(":memory:")
+            self._db.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61')")
+        row = self._indexed.get(text)
+        if row is None:         # each masked text is indexed once per search
+            row = self._indexed[text] = len(self._indexed) + 1
+            # escaped line breaks too: '\\nword' is one word in the stored JSON. A
+            # lone surrogate (raw SQL writes) cannot be bound: '?' separates words.
+            # One backslash per escape: a pattern that takes a run of them rescans
+            # the run from every position.
+            # and once with its letters folded (ł as l): callers pass a word
+            # either way, as typed or folded
+            from .shadow import fold_py
+            both = text + " " + re.sub(r"\\[nrtbf]", " ", text)
+            both += " " + fold_py(both)
+            self._db.execute("INSERT INTO t(rowid, x) VALUES (?, ?)",
+                             (row, both.encode("utf-8", "replace").decode("utf-8")))
+        match_q = match_q.encode("utf-8", "replace").decode("utf-8")
+        return self._db.execute("SELECT 1 FROM t WHERE t MATCH ? AND rowid = ?",
+                                (match_q, row)).fetchone() is not None
+
+    def shows_stem(self, toks: list[str], text: str) -> bool:
+        """Is any of ``toks`` found in ``text`` the way the shadow finds it (a
+        word cut to its stem)?"""
+        from .shadow import normalize_py, normalize_terms
+        txt = normalize_py(text)
+        return any(t in txt for tok in toks for t, _a, _r in normalize_terms(tok) if len(t) >= 3)
+
+    def shadow_text(self, tenant_id: str) -> Callable:
+        """The ``masked`` callback of ``shadow_search`` (see ``_shown_rows``)."""
+        from .shadow import _shape_hit, normalize_py
+        memo = self._shadow
+
+        def masked(conn, tier, k1, k2, txt):
+            key = (tier, k1, k2)
+            if key not in memo:
+                memo[key] = None
+                # the rendering keeps every hint word; a \\u escape shows as " uXXXX"
+                if _redact.may_hold_secret(txt) or _U_ESCAPE.search(txt):
+                    hit = _shape_hit(conn, tenant_id, tier, k1, k2, "", 0)
+                    if hit is not None and _redact.may_mask(hit):
+                        m, counts = _redact.mask_counts(hit)
+                        if counts:
+                            body = m["body"] if isinstance(m["body"], str) else dumps(m["body"])
+                            memo[key] = normalize_py(_redact._PLACEHOLDER.sub(
+                                " ", " ".join((m["key"], m["category"] or "", body))))
+            return memo[key]
+        return masked
+
+
+_U_ESCAPE = re.compile(r" u[0-9a-f]{4}")
+
+
+def _masked_text(m: dict) -> str:
+    """What a masked hit shows to a search: the values of its stored fields.
+    Not the names the hit gives those fields ("tier", "key", "body"), not the
+    tier, and not the placeholders the masker wrote: a guess at a word of the
+    key that is also one of those would be confirmed by every masked record."""
+    src = ([m.get(k) for k in _HAY_FIELDS if k != "tier"] if "tier" in m
+           else [v for k, v in m.items() if k not in ("rank", "snippet")])
+    return _redact._PLACEHOLDER.sub(" ", json.dumps(src, ensure_ascii=False, default=str))
+
+
+def _mask_visible(hit: Any, toks: list[str], gate: _SearchGate,
+                  any_word: bool = False) -> tuple[Any, str | None]:
     """``(masked hit, first query token not visible in it)``; the token is None
-    when the hit holds no credential or shows every token."""
+    when the hit holds no credential or shows every token (``any_word``: at
+    least one)."""
     m, counts = _redact.mask_counts(hit)
     if counts and isinstance(m, dict):
         if "snippet" in m:
             m["snippet"] = None
-        src = ({k: m.get(k) for k in _HAY_FIELDS} if "tier" in m
-               else {k: v for k, v in m.items() if k not in ("rank", "snippet")})
+        text = _masked_text(m)
         from .shadow import fold_py
-        hay = fold_py(json.dumps(src, ensure_ascii=False, default=str))
-        return m, next((t for t in toks if t not in hay), None)
+        folded = fold_py(text)
+        missing = [t for t in toks if not gate.shows(t, text, folded)]
+        if missing and not (any_word and (len(missing) < len(toks)
+                                          or gate.shows_stem(toks, text))):
+            return m, missing[0]
     return m, None
 
 
@@ -2428,9 +2659,9 @@ class MemoryClient:
         Raises: StorageError on backend failure; empty list on empty / invalid query.
         """
         limit = _clamp_limit(limit)  # CORE-5: negative=unbounded; huge=full-scan. Clamp.
-        match_q = _sanitize_fts5_query(query, prefix=prefix)
         if self._refuses(query):  # R2: a whole key is never answered
             return stamp([], refused_secret_verdict())
+        match_q = _sanitize_fts5_query(query, prefix=prefix)
         if not match_q:
             # An empty / invalid query is a zero like any other, and it names a
             # cause like any other. `tokens_total=0` is what lets explain() say
@@ -2449,22 +2680,26 @@ class MemoryClient:
         # existing DBs — FLAGGED for lead review; guarded for now by this lock +
         # the zero-cross-tenant-leak regression test (test_core3_tenant_isolation).
         cat_clause = " AND e.category = ?" if category else ""
-        params = ((match_q, self._tenant_id, category, limit) if category
-                  else (match_q, self._tenant_id, limit))
-        with self._storage.connection() as conn:
-            rows = _fts_query(
-                conn,
-                "SELECT e.id, e.tenant_id, e.category, e.name, e.status, e.body, e.created_at, e.updated_at "
-                "FROM entities_fts f "
-                "JOIN entities e ON e.rowid = f.rowid "
-                "WHERE entities_fts MATCH ? AND f.tenant_id = ?" + cat_clause + " "
-                # D2: name-weighted bm25 (NAME_WEIGHT), query-time rank config.
-                "AND rank MATCH '" + _entity_rank_cfg() + "' "
-                "ORDER BY rank LIMIT ?",
-                params,
-                "entities_fts",
-            )
-        ents = [self._row_to_entity(r) for r in rows]
+        params = ((match_q, self._tenant_id, category) if category
+                  else (match_q, self._tenant_id))
+        def fetch(n: int) -> list:
+            with self._storage.connection() as conn:
+                rows = _fts_query(
+                    conn,
+                    "SELECT e.id, e.tenant_id, e.category, e.name, e.status, e.body, e.created_at, e.updated_at "
+                    "FROM entities_fts f "
+                    "JOIN entities e ON e.rowid = f.rowid "
+                    "WHERE entities_fts MATCH ? AND f.tenant_id = ?" + cat_clause + " "
+                    # D2: name-weighted bm25 (NAME_WEIGHT), query-time rank config.
+                    "AND rank MATCH '" + _entity_rank_cfg() + "' "
+                    "ORDER BY rank LIMIT ?",
+                    (*params, n),
+                    "entities_fts",
+                )
+            return [self._row_to_entity(r) for r in rows]
+
+        # R2: a row matched only inside its credential takes no LIMIT slot
+        ents = self._visible_fill(fetch, query, limit, masked=True)
         # v0.4.10: proximity re-rank (see search()). Multi-word, non-prefix only;
         # re-orders the fetched rows, never drops one.
         query_tokens = _match_tokens(query)
@@ -2479,7 +2714,7 @@ class MemoryClient:
                 keyed.append((_proximity_bucket(query_tokens, text), idx, e))
             keyed.sort(key=lambda t: (t[0], t[1]))
             ents = [t[2] for t in keyed]
-        return stamp(self._gate_hits(query, ents)[0], ok_verdict())
+        return stamp(ents, ok_verdict())
 
     @_track_op("search")
     def search(self, query: str, *, limit: int = 20, prefix: bool = False,
@@ -2510,8 +2745,188 @@ class MemoryClient:
             return stamp([], refused_secret_verdict())
         # _search_rows runs the R1/R2 exit gate (_gate_hits) on every stage it
         # returns from, so these rows are already masked and filtered, once.
-        rows = self._search_rows(query, limit=limit, prefix=prefix, tiers=tiers)
+        rows = None if prefix else self._ranked_fill(query, limit, tiers)
+        if rows is None:
+            rows = self._search_rows(query, limit=limit, prefix=prefix, tiers=tiers)
         return stamp(rows, ok_verdict())
+
+    def _ranked_fill(self, query: str, limit: int,
+                     tiers: tuple[str, ...] | None) -> list[dict[str, Any]] | None:
+        """``search()`` for several words on a large store: the rows holding
+        every word, then the best rows for its less common words (2026-12-29).
+
+        Without it a query no row matched in full fell back to its ONE longest
+        word, which on a large store returns rows about something else. None
+        means "use the usual path": a small store or a single word.
+
+        The rows holding every word are read first and returned as they are
+        when they fill ``limit``. Only a short result is filled, and only from
+        the words found in no more rows than the recall depth (200): their rows
+        are listed in full, scored together and ranked (``_ranked_ids``). A
+        more common word is not counted past that many rows, so the cost does
+        not grow with the store. With no such word the usual path finishes the
+        result."""
+        from . import _flags
+        from .multi_record import _CORPUS_TIERS, _SCOPE_TABLES, _significant_tokens, recall_depth
+        limit = _clamp_limit(limit)
+        toks = (list(dict.fromkeys(_significant_tokens(query[:MAX_QUERY_CHARS])))[:24]
+                if isinstance(query, str) else [])
+        if (limit <= 0 or len(toks) < 2
+                or not _flags.on_default("SIBYL_MEMORY_RANKED_ORDER")
+                or not set(tiers or ()) <= set(_SCOPE_TABLES)):    # the usual path names it
+            return None
+        tables = tuple(_SCOPE_TABLES[t] for t in tiers) if tiers else _CORPUS_TIERS
+        if not self._storage.more_rows_than(tables, self.get_tenant(), recall_depth(0) * 20):
+            return None
+        gate = _SearchGate()
+        head = self._visible_fill(
+            lambda n: self._search_strict(query, limit=n, tiers=tiers),
+            query, limit, masked=True, gate=gate)
+        if len(head) >= limit:
+            return head
+        listed = recall_depth(0)
+        # no row holds it, or too many to tell rows apart: such a word ranks
+        # nothing. "Too many" is asked of the rows that visibly hold the word,
+        # so a match inside a masked credential does not decide it. That
+        # look reads every row holding the word (about 3 ms a word), so it
+        # is taken only up to `_HIDDEN_ROWS_ASKED` rows past the depth: a
+        # word in more rows is common unasked, and is misjudged only when
+        # more rows than that hide it.
+        holding: dict[str, list[dict[str, Any]]] = {}
+        most = listed + _HIDDEN_ROWS_ASKED
+        counts = self._tier_counts(toks, tiers, cap=most)
+        for t, n in counts.items():
+            rows = sum(n.values())
+            if not rows or rows > most or (rows > listed and not self._masking()):
+                continue
+            held = self._holder_rows(t, tiers, max(rows, listed))   # every row holding it
+            if rows > listed and len(held) - len(self._hidden_idents(t, held, gate)) > listed:
+                continue
+            holding[t] = held
+        holders = list({(r["tier"], r["_rid"]): r for rows in holding.values() for r in rows}.values())
+        self._visible_rows("", holders, gate)       # each row judged once, into gate.rows
+        # A word found in a handful of rows may be found only inside masked
+        # credentials: then it is as unknown as a word that is not there. It
+        # weighs by the rows that show it.
+        df = {t: len(rows) - len(self._hidden_idents(t, rows, gate)) if self._masking() else len(rows)
+              for t, rows in holding.items()}
+        known = [t for t in toks if df.get(t)]
+        if not known:
+            return self._search_rows(query, limit=limit, tiers=tiers, gate=gate, head=head)
+        by_tier = {t: {tier: sum(1 for r in holding[t] if r["tier"] == tier)
+                       for tier in ("entity", "state", "reference", "journal")} for t in known}
+        have = {_ident(h) for h in head}
+        best = self._ranked_ids(
+            known, limit=len(holders), tiers=tiers, gate=gate,
+            tier_counts=by_tier, df=df, rows=holders)
+        # the journal keeps its share of the result, as in every search
+        room = max(1, limit // 4) - sum(1 for h in head if h["tier"] == "journal")
+        picked: list[dict[str, Any]] = []
+        for h in best:
+            if h["tier"] == "journal":
+                if room <= 0 or _ident(h) in have:
+                    continue
+                room -= 1
+            picked.append(h)
+            if len(picked) >= limit + len(head):
+                break
+        # the head is masked, so a row is told from the head's by its masked key
+        rows = self._hydrate_hits([(h, known) for h in self._with_keys(picked)])
+        rows = self._gate_hits(" ".join(known), rows, any_word=True, gate=gate)[0]
+        out = head + [h for h in rows if _ident(h) not in have][:limit - len(head)]
+        if not out:
+            return self._search_rows(query, limit=limit, tiers=tiers, gate=gate, head=head)
+        # free places go to other forms of the words ("Kowalski" for
+        # "Kowalskiego") from the part-word index, as on the usual path
+        return self._append_shadow(out, query, limit=limit, tiers=tiers,
+                                   decisive_only=True, gate=gate)
+
+    def _holder_rows(self, token: str, tiers: tuple[str, ...] | None,
+                     most: int) -> list[dict[str, Any]]:
+        """Up to ``most`` rows that hold ``token``, by id only (no key, no
+        score, in no order): a word in half the store costs what a rare one
+        does. ``_with_keys`` names the rows that are kept."""
+        match_q = _sanitize_fts5_query(token)
+        out: list[dict[str, Any]] = []
+        if not match_q:
+            return out
+        with self._storage.connection() as conn:
+            for tier in ("entity", "state", "reference", "journal"):
+                if (tiers and tier not in tiers) or len(out) >= most:
+                    continue
+                table = _RANK_TABLES[tier][1]
+                for r in _fts_query(
+                        conn,
+                        f"SELECT f.rowid AS rid{', f.event_id AS event' if tier == 'journal' else ''} "
+                        # CORE-3 lock: tenant boundary — do not remove.
+                        f"FROM {table} f WHERE {table} MATCH ? AND f.tenant_id = ? LIMIT ?",
+                        (match_q, self._tenant_id, most - len(out)), table):
+                    if tier == "journal":
+                        out.append({"tier": tier, "key": r["event"], "category": None, "rank": 0.0,
+                                    "_rid": r["event"], "_frid": r["rid"]})
+                    else:
+                        out.append({"tier": tier, "key": None, "category": None, "rank": 0.0,
+                                    "_rid": r["rid"]})
+        return out
+
+    @_gate_only("search")
+    def _visible_count(self, token: str, tiers: tuple[str, ...] | None, most: int,
+                       gate: _SearchGate) -> tuple[int, int]:
+        """How many rows visibly hold ``token``, counted up to ``most + 1``,
+        and how many rows that hide it were found on the way.
+
+        R2: a row that holds the token only inside a masked credential does
+        not count. A row the masker cannot change shows every word it holds,
+        so when more than ``most`` such rows are among the first read, the
+        answer is ``most + 1`` and nothing is masked. Otherwise each row that
+        may hide the token is masked and looked at, and the rows behind the
+        hiding ones are read until ``most + 1`` visible rows are found or no
+        row is left: up to ``most`` the answer is exact however many rows
+        hide the token, and it costs more only by those rows."""
+        n = most + 1
+        while True:
+            rows = self._holder_rows(token, tiers, n)
+            if not self._masking():
+                return min(len(rows), most + 1), 0
+            may_hide = 0
+            with self._storage.connection() as conn:
+                for tier in {r["tier"] for r in rows}:
+                    may_hide += len(self._flagged_ids(
+                        conn, tier, [r["_rid"] for r in rows if r["tier"] == tier]))
+            if len(rows) - may_hide > most:
+                return most + 1, 0
+            if n == most + 1 and len(rows) == n:
+                n *= 2          # as many rows again may settle it before any row is masked
+                continue
+            hidden = len(self._hidden_idents(token, rows, gate))
+            if len(rows) - hidden > most or len(rows) < n:
+                return min(len(rows) - hidden, most + 1), hidden
+            n = max(n + hidden, 2 * n)
+
+    def _with_keys(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """``rows`` (from ``_holder_rows``) with ``key`` and ``category`` read
+        from storage, order kept. A row deleted since is left out."""
+        sql = {"entity": "SELECT rowid AS rid, name AS key, category FROM entities",
+               "state": "SELECT rowid AS rid, document_key AS key, NULL AS category FROM state_documents",
+               "reference": "SELECT rowid AS rid, doc_key AS key, NULL AS category FROM reference_documents"}
+        named: dict[tuple, Any] = {}
+        with self._storage.connection() as conn:
+            for tier, select in sql.items():
+                ids = [r["_rid"] for r in rows if r["tier"] == tier]
+                if ids:
+                    for r in conn.execute(
+                            # CORE-3: tenant clause on every load.
+                            f"{select} WHERE +tenant_id = ? AND rowid IN ({','.join('?' * len(ids))})",
+                            (self._tenant_id, *ids)):
+                        named[(tier, r["rid"])] = (r["key"], r["category"])
+        out = []
+        for r in rows:
+            if r["tier"] == "journal":
+                out.append(r)
+            elif (r["tier"], r["_rid"]) in named:
+                key, category = named[(r["tier"], r["_rid"])]
+                out.append({**r, "key": key, "category": category})
+        return out
 
     # ------------------------------------------------------------------
     # R1/R2: the search exits (snippets, visibility filter, whole-key refusal)
@@ -2520,11 +2935,14 @@ class MemoryClient:
         """R2: a query that itself holds a credential is never answered."""
         return getattr(self, "mask_reads", True) and _redact.looks_secret(query)
 
-    def _gate_hits(self, query: str, rows: list) -> tuple[list, list[str]]:
+    def _gate_hits(self, query: str, rows: list, *, any_word: bool = False,
+                   gate: _SearchGate | None = None) -> tuple[list, list[str]]:
         """Mask each hit. A hit that holds a credential loses its snippet
         (both snippet kinds are cut from raw text and can start mid-key) and is
-        kept only when every query token is visible in its masked rendering, so
-        a fragment of a masked key can never be confirmed by a hit (R2).
+        kept only when every word it had to match is visible in its masked
+        rendering, so a fragment of a masked key can never be confirmed by a
+        hit (R2). ``any_word`` is for multi_record_search, which already
+        dropped each word's hidden matches and needs only one word per row.
         Returns the rows and the query tokens that caused a drop.
 
         The same predicate (``_mask_visible``) runs at RECALL time
@@ -2535,10 +2953,11 @@ class MemoryClient:
         if not getattr(self, "mask_reads", True):
             return rows, []
         toks = _vis_tokens(query)
+        gate = _SearchGate() if gate is None else gate
         out: list = []
         dropped: list[str] = []
         for hit in rows:
-            m, miss = _mask_visible(hit, toks)
+            m, miss = _mask_visible(hit, toks, gate, any_word)
             if miss is not None:
                 dropped.append(miss)
                 continue
@@ -2546,31 +2965,39 @@ class MemoryClient:
         return out, dropped
 
     # ------------------------------------------------------------------
-    # R2 at recall time (P0, 2026-12-14): a hidden row is removed BEFORE it is
-    # counted (df), scored (coverage, gate counters), used to decide a fallback
-    # (relaxed ladder, shadow append) or allowed to take a LIMIT slot. Search
-    # then behaves exactly as if the row did not match, so no field of a result
-    # or a verdict can tell "matched only inside a masked credential" from "did
-    # not match". A row is hidden when it holds a credential and some query
-    # token is not visible in its masked rendering (the exit gate's rule).
+    # R2 at recall time (P0, 2026-12-14): a hidden match is removed BEFORE it
+    # is counted (df), scored (coverage, gate counters), used to decide a
+    # fallback (relaxed ladder, shadow append) or allowed to take a LIMIT slot.
+    # Search behaves as if the index had been built on the masked text, so no
+    # field of a result or a verdict can tell "matched only inside a masked
+    # credential" from "did not match".
+    #
+    # The question is asked per lookup, about the words THAT lookup required:
+    # every word for a strict AND, the kept words for a relaxed variant, the
+    # one word for a multi_record token. A document that holds a
+    # key is found by its visible words; before, one word it lacked hid it from
+    # the whole query.
     # ------------------------------------------------------------------
     def _masking(self) -> bool:
         return getattr(self, "mask_reads", True)
 
-    def _visible_rows(self, query: str, rows: list) -> list:
-        """``rows`` minus the hidden ones, order kept, rows unchanged.
+    def _visible_rows(self, query: str, rows: list, gate: _SearchGate | None = None) -> list:
+        """``rows`` minus the ones that do not show every word of ``query`` in
+        their masked rendering, order kept, rows unchanged.
 
         Ids-only rows (``_rid``, no body) are read from storage only when their
         stored text could hold a credential (``redact.may_hold_secret``, one SQL
-        filter); hydrated rows are prefiltered the same way in Python."""
+        filter); hydrated rows are prefiltered the same way in Python. ``gate``
+        carries what this search already read (``_SearchGate``)."""
         if not rows or not self._masking():
             return rows
-        hidden = self._hidden_idents(query, rows)
+        hidden = self._hidden_idents(query, rows, _SearchGate() if gate is None else gate)
         if not hidden:
             return rows
         return [h for h in rows if _ident(h) not in hidden]
 
-    def _hidden_idents(self, query: str, rows: list) -> set:
+    def _hidden_idents(self, query: str, rows: list, gate: _SearchGate) -> set:
+        from .shadow import fold_py
         toks = _vis_tokens(query)
         hidden: set = set()
         ids: dict[str, list] = {}
@@ -2578,17 +3005,32 @@ class MemoryClient:
             if "_rid" in h and "body" not in h:
                 ids.setdefault(h.get("tier"), []).append(h["_rid"])
             elif isinstance(h, dict) and _hit_may_hold(h):
-                if _mask_visible(h, toks)[1] is not None:
+                if _mask_visible(h, toks, gate)[1] is not None:
                     hidden.add(_ident(h))
-        if ids:
-            with self._storage.connection() as conn:
-                for tier, rids in ids.items():
-                    flagged = self._flagged_ids(conn, tier, rids)
-                    if not flagged:
-                        continue
-                    for shaped in self._flagged_rows(conn, tier, flagged):
-                        if _mask_visible(shaped, toks)[1] is not None:
-                            hidden.add(_ident(shaped))
+        known = gate.rows
+        for tier, rids in ids.items():
+            new = [r for r in rids if (tier, r) not in known]
+            if new:
+                known.update(((tier, r), None) for r in new)
+                with self._storage.connection() as conn:
+                    shaped = self._flagged_rows(conn, tier, self._flagged_ids(conn, tier, new))
+                cache = self.__dict__.setdefault("_flag_cache", {})
+                for row in shaped:
+                    counts = None
+                    if _redact.may_mask(row):
+                        m, counts = _redact.mask_counts(row)
+                        if counts:
+                            text = _masked_text(m)
+                            known[(tier, row["_rid"])] = (_ident(row), text, fold_py(text))
+                    if not counts:
+                        # the masker changes nothing in this version of the row:
+                        # it is not read again until the row changes
+                        seen = cache.get((tier, row["_rid"]))
+                        if seen is not None:
+                            cache[(tier, row["_rid"])] = (seen[0], False)
+            for got in (known[(tier, r)] for r in rids):
+                if got is not None and not all(gate.shows(t, got[1], got[2]) for t in toks):
+                    hidden.add(got[0])
         return hidden
 
     def _flagged_ids(self, conn: sqlite3.Connection, tier: str, rids: list) -> list:
@@ -2597,7 +3039,10 @@ class MemoryClient:
         The answer per row is cached on the client against the row's version
         (timestamp, key, category and the byte length of every stored column),
         read in one cheap query that never decodes a body; only a new or
-        changed row pays the text scan (``sibyl_may_hold``)."""
+        changed row pays the text scan (``sibyl_may_hold``). A row the masker
+        then changes nothing in is remembered as unflagged
+        (``_hidden_idents``), so a long document full of hint words is masked
+        once per version, not once per search."""
         table, cols, key_sql, cat_sql = _FLAG_SQL[tier]
         id_col = "id" if tier == "journal" else "rowid"
         cache = self.__dict__.setdefault("_flag_cache", {})
@@ -2637,10 +3082,10 @@ class MemoryClient:
 
     def _flagged_rows(self, conn: sqlite3.Connection, tier: str, rids: list
                       ) -> list[dict[str, Any]]:
-        """Hit-shaped rows (``tier, key, category, body, ts``) among ``rids``
-        whose stored text could hold a credential."""
+        """Hit-shaped rows (``tier, key, category, body, ts``) for ``rids``,
+        which ``_flagged_ids`` already filtered: the caller masks each one, so
+        a second text scan here would decide nothing."""
         table, cols, key_sql, cat_sql = _FLAG_SQL[tier]
-        _register_may_hold(conn)
         id_col = "id" if tier == "journal" else "rowid"
         out: list[dict[str, Any]] = []
         for i in range(0, len(rids), 500):
@@ -2649,8 +3094,8 @@ class MemoryClient:
                 f"SELECT {id_col} AS rid, {key_sql} AS key, {cat_sql} AS category, "
                 f"{', '.join(cols)}, {_FLAG_TS[tier]} AS ts FROM {table} "
                 # CORE-3: tenant clause on every load.
-                f"WHERE +tenant_id = ? AND {id_col} IN ({','.join('?' * len(chunk))}) "
-                f"AND ({_flag_sql(cols)})", (self._tenant_id, *chunk)).fetchall())
+                f"WHERE +tenant_id = ? AND {id_col} IN ({','.join('?' * len(chunk))})",
+                (self._tenant_id, *chunk)).fetchall())
         return out
 
     @staticmethod
@@ -2669,39 +3114,53 @@ class MemoryClient:
         return out
 
     def _visible_fill(self, fetch: Callable[[int], list], vis: str, limit: int,
-                      *, masked: bool = False) -> list:
+                      *, masked: bool = False, gate: _SearchGate | None = None,
+                      first: list | None = None) -> list:
         """The first ``limit`` visible rows of ``fetch``: a hidden row never
         takes a LIMIT slot, so the rows behind it move up exactly as they would
         if it had not matched (fetch more until the slots fill or the source
         runs dry). ``masked=True`` (hydrated rows) runs the exit gate itself, so
-        the rows come back masked and are masked once."""
+        the rows come back masked and are masked once. ``first`` is
+        ``fetch(limit)`` when the caller already holds it; ``gate``: see
+        ``_SearchGate``."""
         if not self._masking() or limit <= 0:
             return fetch(limit)
         n = limit
-        for _ in range(8):
-            got = fetch(n)
-            keep = (self._gate_hits(vis, got)[0] if masked
-                    else self._visible_rows(vis, got))
+        gate = _SearchGate() if gate is None else gate
+        for turn in range(16):
+            got = fetch(n) if first is None else first
+            first = None
+            keep = (self._gate_hits(vis, got, gate=gate)[0] if masked
+                    else self._visible_rows(vis, got, gate))
             hidden = len(got) - len(keep)
             if not hidden or len(keep) >= limit or len(got) < n:
                 return keep[:limit]
-            n = limit + hidden
+            # one key copied into many rows: grow faster, do not give up
+            n = limit + hidden if turn < 7 else 2 * n + hidden
         return keep[:limit]
 
-    def _recall_visible(self, token: str, query: str, *, limit: int,
-                        tiers: tuple[str, ...] | None = None
+    def _recall_visible(self, token: str, *, limit: int,
+                        tiers: tuple[str, ...] | None = None,
+                        gate: _SearchGate | None = None
                         ) -> tuple[list[dict[str, Any]], int]:
-        """``_recall_token`` with the recall-time R2 gate for ``query``."""
-        return self._recall_token(token, limit=limit, tiers=tiers, vis=query)
+        """``_recall_token`` with the recall-time R2 gate: rows where ``token``
+        matches only inside a masked credential are not matches. ``gate``: one
+        for all tokens of one search."""
+        return self._recall_token(token, limit=limit, tiers=tiers,
+                                  gate=_SearchGate() if gate is None else gate)
 
     def _search_rows(self, query: str, *, limit: int = 20, prefix: bool = False,
                      tiers: tuple[str, ...] | None = None,
-                     vis: str | None = None,
-                     masked: bool = True) -> list[dict[str, Any]]:
+                     gate: _SearchGate | None = None,
+                     masked: bool = True,
+                     head: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         """Cross-tier search with a zero-hit paraphrase fallback.
 
-        R2 (P0, 2026-12-14): every stage sees only the rows visible for ``vis``
-        (default: ``query``). A row whose only match is inside a masked
+        ``head``: the strict head, when the caller has already read it.
+
+        R2 (P0, 2026-12-14): every stage sees only the rows that visibly show the
+        words it required (a relaxed variant: the words it kept); the shadow
+        reads such a row's masked text (``shadow._shown_rows``). A row whose only match is inside a masked
         credential is removed from the strict head BEFORE the ``if hits:``
         test, so it can neither take a LIMIT slot nor suppress the relaxed
         ladder or the shadow, exactly as if it had not matched. With ``masked``
@@ -2742,12 +3201,12 @@ class MemoryClient:
         strip restores a clean base to build that on; it is a deliberate,
         measured recall regression in Polish, not a bug.
         """
-        vis = query if vis is None else vis
-        hits = self._visible_fill(
-            lambda n: self._search_strict(query, limit=n, prefix=prefix, tiers=tiers),
-            vis, limit, masked=masked)
+        gate = _SearchGate() if gate is None else gate
         if prefix:
-            return hits
+            return self._prefix_hits(query, limit, tiers, gate, masked)
+        hits = head if head is not None else self._visible_fill(
+            lambda n: self._search_strict(query, limit=n, tiers=tiers),
+            query, limit, masked=masked, gate=gate)
         if hits:
             # THE NON-EMPTY-HEAD APPEND. The strict head is returned first and
             # untouched, always; the shadow may only extend its tail, under the
@@ -2780,7 +3239,7 @@ class MemoryClient:
             # what preserves the precision the strip bought.
             if not _unshortened_single_token(query):
                 hits = self._append_shadow(hits, query, limit=limit, tiers=tiers,
-                                           decisive_only=True, vis=vis, masked=masked)
+                                           decisive_only=True, gate=gate, masked=masked)
             return hits
         # v0.5.0 multi-language search (spec §4.3): the folded-trigram shadow,
         # reached ONLY when the strict pass produced nothing, so a non-empty
@@ -2837,7 +3296,7 @@ class MemoryClient:
             found = self._visible_fill(
                 lambda n, q=relaxed: self._search_strict(q, limit=n, prefix=False,
                                                          tiers=tiers),
-                vis, limit, masked=masked)
+                relaxed, limit, masked=masked, gate=gate)
             if found:
                 relaxed_hits = found
                 break
@@ -2851,48 +3310,56 @@ class MemoryClient:
             # figure was one guarded probe away. A head is a reason to rank the
             # shadow below it, not a reason to refuse to look.
             return self._append_shadow(relaxed_hits, query, limit=limit,
-                                       tiers=tiers, decisive_only=True, vis=vis,
+                                       tiers=tiers, decisive_only=True, gate=gate,
                                        masked=masked)
         return self._shadow_fallback(query, limit=limit, tiers=tiers,
-                                     normalize=True, vis=vis, masked=masked)
+                                     normalize=True, gate=gate, masked=masked)
+
+    def _prefix_hits(self, query: str, limit: int, tiers: tuple[str, ...] | None,
+                     gate: _SearchGate, masked: bool) -> list[dict[str, Any]]:
+        """``search(prefix=True)``: each record type's visible hits in the
+        index's order, merged by place (the first of each type, then the
+        second of each, curated types before documents before the journal).
+
+        The index's score counts rows that match only inside a masked
+        credential, and it does so per record type. So the score is neither
+        returned (``rank`` is the place in the list, as for a part-word hit)
+        nor compared between record types: either told a right start of a
+        key word from a wrong one, one character at a time. For a query of
+        one word the order within a record type does not move with such a
+        row: every score of the type is scaled alike."""
+        from .shadow import _hit_rank
+        limit = _clamp_limit(limit)
+        found: list[tuple[int, int, int, dict[str, Any]]] = []
+        for n_tier, tier in enumerate(dict.fromkeys(tiers or ("entity", "state", "reference", "journal"))):
+            rows = self._visible_fill(
+                # a strict read gives the journal a quarter of its limit
+                lambda n, t=tier: self._search_strict(
+                    query, limit=4 * n if t == "journal" else n, prefix=True, tiers=(t,)),
+                query, limit, masked=masked, gate=gate)
+            if tier == "journal":
+                rows = rows[:max(1, limit // 4)]    # its share, as in every search
+            found += [(place, _TIER_RANK.get(tier, 0), n_tier, h) for place, h in enumerate(rows)]
+        found.sort(key=lambda f: f[:3])
+        return [{**h, "rank": _hit_rank(i, 0.0)} for i, (_p, _r, _n, h) in enumerate(found[:limit])]
 
     def _append_shadow(self, hits: list[dict[str, Any]], query: str, *, limit: int,
                        tiers: tuple[str, ...] | None,
                        decisive_only: bool = False,
-                       vis: str | None = None,
+                       gate: _SearchGate | None = None,
                        masked: bool = True) -> list[dict[str, Any]]:
         """Append normalized shadow rows after an existing head, de-duped, capped.
 
         Never reorders, never drops, never re-ranks the head — the head list is
         returned unchanged when the shadow adds nothing, and the shadow's own rank
-        scale stays positional-only (see shadow._shape_hit).
-
-        R2 (P0): with ``vis``, a shadow row hidden for ``vis`` is skipped like a
-        row that did not match (it takes neither a slot nor the journal cap),
-        and the shadow is asked for more when hidden rows left slots empty.
-        Only rows that survive de-dup and the journal cap are gated, so with
-        ``masked`` each returned row is masked once."""
+        scale stays positional-only (see shadow._shape_hit). ``gate`` and
+        ``masked``: see ``_shadow_fallback``."""
         if len(hits) >= limit:
             return hits
-        gating = vis is not None and self._masking()
-        n = limit
-        for _ in range(8):
-            extra = self._shadow_fallback(query, limit=n, tiers=tiers,
-                                          normalize=True, decisive_only=decisive_only)
-            if not extra:
-                return hits
-            out, hidden = self._merge_shadow(hits, extra, limit=limit,
-                                             vis=vis if gating else None, masked=masked)
-            if not hidden or len(out) >= limit or len(extra) < n:
-                return out
-            n = limit + hidden
-        return out
-
-    def _merge_shadow(self, hits: list, extra: list, *, limit: int,
-                      vis: str | None, masked: bool) -> tuple[list, int]:
+        extra = self._shadow_fallback(query, limit=limit, tiers=tiers, normalize=True,
+                                      decisive_only=decisive_only, gate=gate)
         seen = {(h.get("tier"), h.get("key"), h.get("category")) for h in hits}
         out = list(hits)
-        hidden = 0
         # The journal cap is a property of the RESULT, not of one pass. Both
         # _search_strict and the shadow apply max(1, limit//4) to their own rows;
         # without this the two caps stack and a contentless journal can retake
@@ -2906,58 +3373,54 @@ class MemoryClient:
                 continue
             if h.get("tier") == "journal" and journal_used >= journal_cap:
                 continue
-            if vis is not None:
-                got = (self._gate_hits(vis, [h])[0] if masked
-                       else self._visible_rows(vis, [h]))
-                if not got:
-                    hidden += 1
-                    continue
-                h = got[0]
-                mident = (h.get("tier"), h.get("key"), h.get("category"))
-                if mident != ident and mident in seen:
+            if masked:      # only the rows that stay, so each is masked once
+                h = self._gate_hits("", [h], gate=gate)[0][0]
+                shown = (h.get("tier"), h.get("key"), h.get("category"))
+                if shown != ident and shown in seen:
                     continue    # the head holds it under its masked key
-                seen.add(mident)
+                seen.add(shown)
             if h.get("tier") == "journal":
                 journal_used += 1
             seen.add(ident)
             out.append(h)
             if len(out) >= limit:
                 break
-        return out, hidden
+        return out
 
     def _shadow_fallback(self, query: str, *, limit: int = 20,
                          tiers: tuple[str, ...] | None = None,
                          normalize: bool = False,
                          decisive_only: bool = False,
-                         vis: str | None = None,
-                         masked: bool = True) -> list[dict[str, Any]]:
+                         gate: _SearchGate | None = None,
+                         masked: bool = False) -> list[dict[str, Any]]:
         """Delegate a zero-hit search to the folded-trigram shadow (shadow.py).
 
         A no-op ``[]`` when the shadow table is absent (a pre-migration or
         read-only DB), and the shadow's own execution is error-contained
         (OperationalError/DatabaseError -> ``[]`` + heal), so a broken or missing
         shadow can never take down the primary search path. Any unexpected error
-        here is swallowed to ``[]`` for the same reason."""
+        here is swallowed to ``[]`` for the same reason.
+
+        R2 (P0): with ``gate`` the shadow scores a row that holds a credential on
+        its masked text, so a match inside the credential is no match. With
+        ``masked`` the rows also come back masked, for the caller to return."""
         # CORE-5: honor the same limit clamp as the primary path so the fallback
         # can never broaden a negative/huge limit into SQLite's unbounded scan.
         limit = _clamp_limit(limit)
         if not limit:
             return []
-        if vis is not None:
-            # R2 (P0): hidden shadow rows never take a slot (see _visible_fill).
-            return self._visible_fill(
-                lambda n: self._shadow_fallback(query, limit=n, tiers=tiers,
-                                                normalize=normalize,
-                                                decisive_only=decisive_only),
-                vis, limit, masked=masked)
+        masking = self._masking()
         try:
             from .shadow import shadow_search
             with self._storage.connection() as conn:
-                return shadow_search(conn, self._tenant_id, query,
+                rows = shadow_search(conn, self._tenant_id, query,
                                      limit=limit, tiers=tiers,
-                                     normalize=normalize, decisive_only=decisive_only)
+                                     normalize=normalize, decisive_only=decisive_only,
+                                     masked=(gate.shadow_text(self._tenant_id)
+                                             if masking and gate is not None else None))
         except Exception:
             return []
+        return self._gate_hits("", rows)[0] if masked and masking else rows
 
     def _search_strict(self, query: str, *, limit: int = 20, prefix: bool = False,
                        tiers: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
@@ -3018,7 +3481,7 @@ class MemoryClient:
                     conn,
                     "SELECT 'entity' AS tier, e.name AS key, e.category, e.body, "
                     "       e.updated_at AS ts, "
-                    "       snippet(entities_fts, 2, '[', ']', '...', " + str(int(SNIPPET_TOKENS)) + ") AS snip, "
+                    "       " + _snippet_sql("entity") +
                     "       rank "
                     "FROM entities_fts f JOIN entities e ON e.rowid = f.rowid "
                     # CORE-3 lock: tenant boundary — do not remove.
@@ -3031,7 +3494,7 @@ class MemoryClient:
                     hits.append({
                         "tier": "entity", "key": r["key"],
                         "category": r["category"],
-                        "body": loads(r["body"]), "snippet": r["snip"],
+                        "body": loads(r["body"]), "snippet": self._snippet_of(conn, "entity", r, match_q),
                         "rank": r["rank"], "ts": r["ts"],
                     })
             if "state" in allowed:
@@ -3039,7 +3502,7 @@ class MemoryClient:
                     conn,
                     "SELECT 'state' AS tier, s.document_key AS key, s.body, "
                     "       s.updated_at AS ts, "
-                    "       snippet(state_documents_fts, 1, '[', ']', '...', " + str(int(SNIPPET_TOKENS)) + ") AS snip, "
+                    "       " + _snippet_sql("state") +
                     "       rank "
                     "FROM state_documents_fts f JOIN state_documents s "
                     "  ON s.rowid = f.rowid "
@@ -3052,7 +3515,7 @@ class MemoryClient:
                 ):
                     hits.append({
                         "tier": "state", "key": r["key"], "category": None,
-                        "body": loads(r["body"]), "snippet": r["snip"],
+                        "body": loads(r["body"]), "snippet": self._snippet_of(conn, "state", r, match_q),
                         "rank": r["rank"], "ts": r["ts"],
                     })
             if "reference" in allowed:
@@ -3060,7 +3523,7 @@ class MemoryClient:
                     conn,
                     "SELECT 'reference' AS tier, d.doc_key AS key, d.body, "
                     "       d.updated_at AS ts, "
-                    "       snippet(reference_documents_fts, 1, '[', ']', '...', " + str(int(SNIPPET_TOKENS)) + ") AS snip, "
+                    "       " + _snippet_sql("reference") +
                     "       rank "
                     "FROM reference_documents_fts f JOIN reference_documents d "
                     "  ON d.rowid = f.rowid "
@@ -3073,7 +3536,7 @@ class MemoryClient:
                 ):
                     hits.append({
                         "tier": "reference", "key": r["key"], "category": None,
-                        "body": r["body"], "snippet": r["snip"],
+                        "body": r["body"], "snippet": self._snippet_of(conn, "reference", r, match_q),
                         "rank": r["rank"], "ts": r["ts"],
                     })
             if "journal" in allowed:
@@ -3094,7 +3557,7 @@ class MemoryClient:
                     conn,
                     "SELECT 'journal' AS tier, j.id AS key, j.ts, "
                     "       j.evaluated, j.acted, j.forward, j.extra, "
-                    "       snippet(journal_events_fts, 1, '[', ']', '...', " + str(int(SNIPPET_TOKENS)) + ") AS snip, "
+                    "       " + _snippet_sql("journal") +
                     "       f.rank AS rank "
                     "FROM journal_events_fts f JOIN journal_events j "
                     "  ON j.id = f.event_id "
@@ -3112,7 +3575,7 @@ class MemoryClient:
                             "forward": loads(r["forward"]),
                             "extra": loads(r["extra"]),
                         },
-                        "snippet": r["snip"], "rank": r["rank"], "ts": r["ts"],
+                        "snippet": self._snippet_of(conn, "journal", r, match_q), "rank": r["rank"], "ts": r["ts"],
                     })
         # Sort by rank (lower = better in FTS5), with a tier tiebreaker: at
         # comparable rank the content tiers (entity/state/reference) sort before
@@ -3224,7 +3687,7 @@ class MemoryClient:
             journal_limit = max(1, limit // 4) if limit > 0 else 0
             got = _fts_query(
                 conn,
-                "SELECT j.id AS key, f.rank AS rank "
+                "SELECT j.id AS key, f.rank AS rank, f.rowid AS frid "
                 "FROM journal_events_fts f JOIN journal_events j "
                 "  ON j.id = f.event_id "
                 # CORE-3 lock: tenant boundary — do not remove.
@@ -3234,8 +3697,9 @@ class MemoryClient:
                 "journal_events_fts",
             )
             saturated["journal"] = len(got) >= journal_limit
+            # `_frid`: the event's row in the index (its `_rid` is the event id)
             rows += [{"tier": "journal", "key": r["key"], "category": None,
-                      "rank": r["rank"], "_rid": r["key"]} for r in got]
+                      "rank": r["rank"], "_rid": r["key"], "_frid": r["frid"]} for r in got]
         return rows, saturated
 
     def _tier_count(self, conn: sqlite3.Connection, tier: str, match_q: str) -> int:
@@ -3257,7 +3721,8 @@ class MemoryClient:
         return int(got[0]["n"]) if got else 0
 
     def _candidate_ids(self, query: str, *, limit: int,
-                       tiers: tuple[str, ...] | None = None
+                       tiers: tuple[str, ...] | None = None,
+                       count: bool = True
                        ) -> tuple[list[dict[str, Any]], int]:
         """Ids-only strict head for ONE token, plus its true strict df.
 
@@ -3265,7 +3730,8 @@ class MemoryClient:
         category, rank) sequence ``_search_strict(query, limit=limit)`` returns
         for a single-token query, with no body and no snippet; ``strict_df`` is
         the summed per-tier COUNT (a tier is only COUNTed when its LIMIT bound;
-        otherwise its count is the rows it returned)."""
+        otherwise its count is the rows it returned). ``count=False`` skips the
+        COUNT for a caller that only wants the rows (a refill); df is then 0."""
         limit = _clamp_limit(limit)
         match_q = _sanitize_fts5_query(query)
         if not match_q or not limit:
@@ -3274,7 +3740,7 @@ class MemoryClient:
         with self._storage.connection() as conn:
             rows, saturated = self._strict_id_rows(conn, match_q, allowed, limit)
             df = 0
-            for tier in ("entity", "state", "reference", "journal"):
+            for tier in ("entity", "state", "reference", "journal") if count else ():
                 if tier not in saturated:
                     continue
                 if saturated[tier]:
@@ -3285,10 +3751,320 @@ class MemoryClient:
         rows.sort(key=lambda h: (h["rank"], _tier_rank.get(h["tier"], 0)))
         return rows[:limit], df
 
+    @_gate_only("search")
+    def _tier_counts(self, tokens: list[str], tiers: tuple[str, ...] | None = None,
+                     *, cap: int | None = None) -> dict[str, dict[str, int]]:
+        """Rows each token matches in the strict index, per tier (COUNT only).
+
+        ``cap``: stop counting a token once more than ``cap`` rows are seen.
+        Its figures are then a lower bound that adds up to more than ``cap``;
+        a token within ``cap`` is counted in full."""
+        allowed = [t for t in ("entity", "state", "reference", "journal")
+                   if not tiers or t in tiers]
+        out: dict[str, dict[str, int]] = {}
+        with self._storage.connection() as conn:
+            for tok in tokens:
+                match_q = _sanitize_fts5_query(tok)
+                seen = out[tok] = {}
+                left = cap
+                for tier in allowed if match_q else ():
+                    if left is None:
+                        seen[tier] = self._tier_count(conn, tier, match_q)
+                        continue
+                    table = _RANK_TABLES[tier][1]
+                    got = _fts_query(
+                        conn,
+                        f"SELECT count(*) AS n FROM (SELECT 1 FROM {table} f "
+                        # CORE-3 lock: tenant boundary — do not remove.
+                        f"WHERE {table} MATCH ? AND f.tenant_id = ? LIMIT ?)",
+                        (match_q, self._tenant_id, left + 1), table)
+                    seen[tier] = int(got[0]["n"]) if got else 0
+                    left -= seen[tier]
+                    if left < 0:
+                        break
+        return out
+
+    @_track_op("search")
+    def _ranked_ids(self, tokens: list[str], *, limit: int, df: dict[str, int],
+                    total: int | None = None,
+                    tiers: tuple[str, ...] | None = None,
+                    gate: _SearchGate | None = None,
+                    tier_counts: dict[str, dict[str, int]] | None = None,
+                    seeds: list[dict[str, Any]] | None = None,
+                    rows: list[dict[str, Any]] | None = None,
+                    floor: float = 0.0) -> list[dict[str, Any]]:
+        """Ids-only rows matching ANY of ``tokens``, best first, every record
+        type scored on one scale.
+
+        multi_record_search uses this when a word matches more rows than the
+        recall depth, where per-word coverage is computed from cut-off lists
+        and is wrong; ``search()`` uses it to fill a short result.
+
+        WHICH ROWS. ``rows`` when the caller holds every row that matches a
+        token (``search()``: all its words are within the recall depth).
+        Otherwise ``_ranked_shortlist``.
+
+        THE SCORE (``_row_score``). A word a row holds counts its weight: its
+        rarity in the whole searched store (``df`` of ``total`` rows, the
+        caller's figures; ``total`` is counted here when not given), never its
+        rarity in the row's own table, so every record type is on one scale.
+        How strongly the row holds the word, and neighbors of the query
+        standing within eight words of each other in the row
+        (SIBYL_MEMORY_RANKED_NEAR), add at most ``_STRENGTH_GAIN`` times that
+        weight again. Which words a row holds therefore decides before how
+        often it repeats them, how short it is or where they stand.
+
+        R2: a row that holds a credential is scored on the words its masked
+        text shows and on nothing else, whether or not a hidden word matched.
+        Its place says nothing about the key.
+
+        ONE ORDER FOR EVERY LIMIT. A pass reads ``_RANKED_WINDOW`` rows per
+        record type whatever ``limit`` is, and a later pass (four times as
+        wide, run only when the rows so far do not fill ``limit``) adds its
+        rows behind the ones already placed. The result for a limit is the
+        start of the result for any larger limit.
+
+        ``floor``: leave out a row when the words it holds are under this
+        share of what the best-supplied row holds (``_share``). A pass that
+        reached such rows is the last one, unless ``limit`` is above what
+        one pass reads (``_RANKED_WINDOW``).
+
+        ``tier_counts``: rows per token and tier (``_tier_counts``), if known.
+        Every row carries ``rank`` (minus its score), ``_held`` (word ->
+        strength), ``_near`` (word -> neighbors found) and ``_share``: the
+        part of the query its words are, a word counting for nothing once half
+        the rows hold it."""
+        from . import _flags
+        limit = _clamp_limit(limit)
+        if limit <= 0 or not tokens:
+            return []
+        order = [t for t in ("entity", "state", "reference", "journal")
+                 if not tiers or t in tiers]
+        gate = _SearchGate() if gate is None else gate
+        size = {t: self._storage.count_rows(_RANK_TABLES[t][0], self._tenant_id) for t in order}
+        if tier_counts is None:
+            tier_counts = self._tier_counts(tokens, tiers)
+        if total is None:
+            total = sum(size.values())
+        weight = {t: _word_weight(total, df.get(t, 0)) for t in tokens}
+        part = {t: _share_weight(total, df.get(t, 0)) for t in tokens}
+        query = {t: _sanitize_fts5_query(t) for t in tokens}
+        pairs = {(a, b): f"NEAR({query[a]} {query[b]}, 8)"
+                 for a, b in zip(tokens, tokens[1:]) if a != b
+                 } if _flags.on_default("SIBYL_MEMORY_RANKED_NEAR") else {}
+
+        def match(toks: list[str]) -> str:
+            """Any of the words, and any pair of neighbors standing close."""
+            kept = set(toks)
+            return " OR ".join([query[t] for t in toks]
+                               + [q for (a, b), q in pairs.items() if a in kept and b in kept])
+
+        out: list[dict[str, Any]] = []
+        seen: set[tuple] = set()
+        window = _RANKED_WINDOW
+        for _pass in range(8):
+            if rows is not None:
+                found, more = list(rows), False
+            else:
+                found, more = self._ranked_shortlist(tokens, order, window, gate, match,
+                                                     query, seeds)
+            scored = self._ranked_scores(found, tokens, order, size, tier_counts, weight,
+                                         part, query, pairs, gate)
+            under = 0
+            if floor and scored:
+                least = max(h["_share"] for h in scored) * floor
+                under = len(scored)
+                scored = [h for h in scored if h["_share"] >= least]
+                under -= len(scored)
+            scored.sort(key=_rank_key)
+            fresh = [h for h in scored if (h["tier"], h["_rid"]) not in seen]
+            if more:
+                fresh = fresh[:window - len(out)]
+            out += fresh
+            seen.update((h["tier"], h["_rid"]) for h in fresh)
+            # rows under the floor end the reading only for a limit one pass
+            # can fill; a larger limit reads on
+            if len(out) >= limit or not more or (under and limit <= _RANKED_WINDOW):
+                break
+            window *= 4
+        return out[:limit]
+
+    def _ranked_shortlist(self, tokens: list[str], order: list[str], window: int,
+                          gate: _SearchGate, match: Callable[[list[str]], str],
+                          query: dict[str, str], seeds: list[dict[str, Any]] | None
+                          ) -> tuple[list[dict[str, Any]], bool]:
+        """The rows one pass of ``_ranked_ids`` scores, and whether a record
+        type holds more matching rows than were read.
+
+        Per record type, the best ``window`` rows by the index's own bm25 for
+        what the score counts: any of the words and any pair of neighbors
+        (``_ranked_window``). The index ranks a long row low however many of
+        the words it holds, so two groups are asked for by name: ``seeds``
+        (rows the caller knows hold the rarer words), and the rows that hold
+        every word, while one pass can read them all. When more rows than that
+        hold every word, holding every word tells few rows apart, and the
+        index's order chooses among them like among any others."""
+        found: list[dict[str, Any]] = []
+        more = False
+        for tier in order:
+            got, cut = self._ranked_window(tier, match(tokens), window, tokens, gate, match)
+            found += got
+            more = more or cut
+        if len(tokens) > 1:
+            all_q = " AND ".join(query.values())
+
+            def holding_all(n: int) -> list[dict[str, Any]]:
+                with self._storage.connection() as conn:
+                    got = self._strict_id_rows(conn, all_q, set(order), n)[0]
+                got.sort(key=lambda h: (h["rank"], _TIER_RANK.get(h["tier"], 0)))
+                return got[:n]
+            every = self._visible_fill(holding_all, " ".join(tokens), window + 1, gate=gate)
+            if len(every) <= window:
+                found += every
+        found += [h for h in (seeds or ())[:window] if "_rid" in h and h.get("tier") in order]
+        return found, more
+
+    def _ranked_scores(self, found: list[dict[str, Any]], tokens: list[str], order: list[str],
+                       size: dict[str, int], tier_counts: dict[str, dict[str, int]],
+                       weight: dict[str, float], part: dict[str, float],
+                       query: dict[str, str], pairs: dict[tuple, str],
+                       gate: _SearchGate) -> list[dict[str, Any]]:
+        """``found`` scored (see ``_ranked_ids``), in no order; a row that
+        shows none of the words is left out."""
+        from .shadow import fold_py
+        masking = self._masking()
+        cands: dict[tuple, dict[str, Any]] = {}
+        for r in found:
+            if r["tier"] != "journal" or "_frid" in r:
+                cands.setdefault((r["tier"], r["_rid"]), r)
+        if masking:
+            self._visible_rows("", list(cands.values()), gate)   # each row judged once, into gate.rows
+        whole = sum(part.values())
+        out: list[dict[str, Any]] = []
+        with self._storage.connection() as conn:
+            for tier in order:
+                mine = {(int(r["_frid"]) if tier == "journal" else int(r["_rid"])): r
+                        for r in cands.values() if r["tier"] == tier}
+                if not mine:
+                    continue
+                _base, table, cfg = _RANK_TABLES[tier]
+                cfg = cfg()
+                ids = ",".join(str(i) for i in mine)
+
+                def scan(match_q: str, ranked: bool) -> list:
+                    """The candidate rows of this tier that match, with their bm25."""
+                    return _fts_query(
+                        conn,
+                        f"SELECT f.rowid AS rid{', f.rank AS rank' if ranked else ''} "
+                        f"FROM {table} f WHERE {table} MATCH ? AND +f.rowid IN ({ids}) "
+                        # CORE-3 lock: tenant boundary — do not remove.
+                        "AND f.tenant_id = ?" + (f" AND rank MATCH '{cfg}'" if cfg and ranked else ""),
+                        (match_q, self._tenant_id), table)
+
+                # what a row holding a credential shows; None for every other row
+                shown = {i: gate.rows.get((tier, r["_rid"])) if masking else None
+                         for i, r in mine.items()}
+                held: dict[int, dict[str, float]] = {i: {} for i in mine}
+                for t in tokens:
+                    n = tier_counts.get(t, {}).get(tier)
+                    if n == 0:
+                        continue            # counted: no row of this tier holds it
+                    own = _index_weight(size[tier], n or 0)
+                    folded = fold_py(t)
+                    for r in scan(query[t], True):
+                        masked = shown[r["rid"]]
+                        if masked is None or gate.shows(folded, masked[1], masked[2], word=True):
+                            held[r["rid"]][t] = -r["rank"] / own
+                close: dict[int, dict[str, int]] = {}
+                for (a, b), near_q in pairs.items():
+                    if any(a in h and b in h for h in held.values()):
+                        for r in scan(near_q, False):
+                            h = held[r["rid"]]
+                            if a in h and b in h:
+                                n = close.setdefault(r["rid"], {})
+                                n[a] = n.get(a, 0) + 1
+                                n[b] = n.get(b, 0) + 1
+                for i, r in mine.items():
+                    h = held[i]
+                    if h:
+                        near = close.get(i, {})
+                        out.append({**r, "rank": -_row_score(weight, h, near),
+                                    "_held": h, "_near": near,
+                                    "_share": sum(part[t] for t in h) / whole if whole else 1.0})
+        return out
+
+    def _ranked_window(self, tier: str, match_q: str, want: int, tokens: list[str],
+                       gate: _SearchGate, match: Callable[..., str]
+                       ) -> tuple[list[dict[str, Any]], bool]:
+        """The best rows of one tier for ``match_q`` by the index's own bm25:
+        ``want`` of them (the journal: a quarter, as in every search), and
+        whether the tier holds more matching rows than that.
+
+        R2: as if the index held only what each row shows. A row holding a
+        credential is ranked on its visible words (``_rescore_shown``), and the
+        rows behind it move up: the tier is read further until the window is
+        full of rows that no unread row can beat, however many rows hold the
+        same credential."""
+        n, width = want, None
+        kept: list[dict[str, Any]] = []
+        more = False
+        for _turn in range(10):
+            with self._storage.connection() as conn:
+                rows, cut_off = self._strict_id_rows(conn, match_q, {tier}, n)
+            more = bool(cut_off.get(tier))
+            if width is None:
+                width = len(rows)
+            if not self._masking():
+                return rows, more
+            last = rows[-1]["rank"] if rows and more else None
+            kept = self._rescore_shown(tokens, rows, last, gate, match)
+            if last is None or len(kept) >= width:
+                break
+            n *= 4
+        kept.sort(key=lambda h: h["rank"])
+        return kept[:width], more
+
+    def _rescore_shown(self, tokens: list[str], rows: list, last: float | None,
+                       gate: _SearchGate, match: Callable[[list[str]], str]) -> list:
+        """``rows`` (one tier) with every credential-holding row ranked on its
+        visible words. One that shows none of them is dropped, and so is one
+        whose new rank falls past ``last``, the last rank read when the tier
+        holds more rows than were read: a row not read yet may beat it."""
+        from .shadow import fold_py
+        self._visible_rows("", rows, gate)      # masks each flagged row once, into gate.rows
+        out = []
+        with self._storage.connection() as conn:
+            for r in rows:
+                held = gate.rows.get((r["tier"], r["_rid"]))
+                if held is None:
+                    out.append(r)
+                    continue
+                shown = [t for t in tokens if gate.shows(fold_py(t), held[1], held[2], word=True)]
+                rank = self._rank_of(conn, r["tier"], r["_rid"], match(shown)) if shown else None
+                if rank is not None and (last is None or rank <= last):
+                    out.append({**r, "rank": rank})
+        return out
+
+    def _rank_of(self, conn: sqlite3.Connection, tier: str, rid: Any,
+                 match_q: str) -> float | None:
+        table, id_col, cfg = {
+            "entity": ("entities_fts", "rowid", _entity_rank_cfg()),
+            "state": ("state_documents_fts", "rowid", _keyed_rank_cfg()),
+            "reference": ("reference_documents_fts", "rowid", _keyed_rank_cfg()),
+            "journal": ("journal_events_fts", "event_id", None)}[tier]
+        got = _fts_query(
+            conn,
+            f"SELECT rank FROM {table} WHERE {table} MATCH ? "
+            # CORE-3 lock: tenant boundary — do not remove.
+            f"AND tenant_id = ? AND {id_col} = ?"
+            + (f" AND rank MATCH '{cfg}'" if cfg else ""),
+            (match_q, self._tenant_id, rid), table)
+        return got[0]["rank"] if got else None
+
     @_track_op("search")  # one tracked search per token, exactly as 0.9.0
     def _recall_token(self, token: str, *, limit: int,
                       tiers: tuple[str, ...] | None = None,
-                      vis: str | None = None
+                      gate: _SearchGate | None = None
                       ) -> tuple[list[dict[str, Any]], int]:
         """Stage-1 recall for one multi_record token: ``(candidates, df)``.
 
@@ -3311,13 +4087,13 @@ class MemoryClient:
         ``tiers`` (2.C ``scope="graph"``) restricts every step, head, df COUNT
         and shadow alike, to those tiers; None is all four, as before."""
         if len(_match_tokens(token)) >= 2:
-            hits = self._search_rows(token, limit=limit, tiers=tiers, vis=vis,
+            hits = self._search_rows(token, limit=limit, tiers=tiers, gate=gate,
                                      masked=False)
             return hits, len(hits)
         head, strict_df = self._candidate_ids(token, limit=limit, tiers=tiers)
-        if vis is not None and self._masking():
-            head, strict_df = self._visible_head(token, vis, head, strict_df,
-                                                 limit=limit, tiers=tiers)
+        if gate is not None and self._masking():
+            head, strict_df = self._visible_head(token, head, strict_df,
+                                                 limit=limit, tiers=tiers, gate=gate)
         # The shadow keeps its 0.9.0 envelope at every depth: it is consulted
         # only below 200 strict rows and returns at most 200 in total. Scaling
         # it with K would decode bodies in stage 1 (shadow rows come back
@@ -3329,31 +4105,37 @@ class MemoryClient:
             if _unshortened_single_token(token) or len(head) >= shadow_limit:
                 return head, strict_df
             out = self._append_shadow(head, token, limit=shadow_limit, tiers=tiers,
-                                      decisive_only=True, vis=vis, masked=False)
+                                      decisive_only=True, gate=gate, masked=False)
             return out, strict_df + (len(out) - len(head))
         fb = self._shadow_fallback(token, limit=shadow_limit, tiers=tiers,
-                                   normalize=True, vis=vis, masked=False)
+                                   normalize=True, gate=gate, masked=False)
         return fb, len(fb)
 
-    def _visible_head(self, token: str, vis: str, head: list, strict_df: int, *,
-                      limit: int, tiers: tuple[str, ...] | None) -> tuple[list, int]:
-        """R2 (P0): the ids-only strict head and its df with the rows hidden
-        for ``vis`` removed, as if they had never matched: the head is refilled
+    def _visible_head(self, token: str, head: list, strict_df: int, *,
+                      limit: int, tiers: tuple[str, ...] | None,
+                      gate: _SearchGate) -> tuple[list, int]:
+        """R2 (P0): the ids-only strict head and its df with the rows that do
+        not show ``token`` removed, as if they had never matched: the head is refilled
         past them and df drops by each one.
 
-        Rows past the head stay in df's raw COUNT (no per-query scan of the
-        whole match set). Telling a hidden row apart there takes a WHOLE-token
-        guess of the credential (the strict index has no substrings; the
-        substring shadow is capped and never counted past its cap) plus more
-        decoy rows than the recall depth (>= 200) written per guess."""
-        keep = self._visible_rows(vis, head)
+        When no more than ``limit`` rows visibly hold the token, df is their
+        exact number, however many rows hide it. Past that, rows beyond the
+        head stay in df's raw COUNT (no per-query scan of the whole match
+        set): telling a hidden row apart there takes a WHOLE-token guess of
+        the credential (the strict index has no substrings; the substring
+        shadow is capped and never counted past its cap) plus more rows than
+        the recall depth (>= 200) that visibly hold the guessed word."""
+        keep = self._visible_rows(token, head, gate)
         hidden = len(head) - len(keep)
         if not hidden:
             return head, strict_df
         if len(head) >= limit:
             keep = self._visible_fill(
-                lambda n: self._candidate_ids(token, limit=n, tiers=tiers)[0],
-                vis, limit)
+                lambda n: self._candidate_ids(token, limit=n, tiers=tiers, count=False)[0],
+                token, limit, gate=gate, first=head)
+            shown = self._visible_count(token, tiers, limit, gate)[0]
+            if shown <= limit:
+                return keep, shown
         return keep, max(0, strict_df - hidden)
 
     @_gate_only("search")
@@ -3573,34 +4355,48 @@ class MemoryClient:
             return ids
         return [i for i in ids if i in marked]
 
+    def _snippet_of(self, conn: sqlite3.Connection, tier: str, row: Any,
+                    match_q: str) -> str | None:
+        """The snippet of a row read with ``_snippet_sql``. A long text is cut
+        by the index's snippet() only while it holds few enough matches
+        (``_SNIPPET_MAX_MATCHES``, counted by the index's highlight(), whose
+        work grows with the text, not with the square of its matches). Past
+        that the snippet starts at the first match (``_cut_snippet``), so one
+        long record full of the query's words cannot hold up a search."""
+        if not row["long"]:
+            return row["snip"]
+        table, col, _name = _SNIPPET_COLS[tier]
+        # CORE-3 lock: tenant boundary — do not remove.
+        where = f"FROM {table} f WHERE {table} MATCH ? AND f.tenant_id = ? AND f.rowid = ?"
+        args = (match_q, self._tenant_id, row["frid"])
+        got = _fts_query(
+            conn, f"SELECT highlight({table}, {col}, char(2), char(3)) AS h {where}", args, table)
+        marked = (got[0]["h"] if got else None) or ""
+        if marked.count(_MARK_OPEN) > _SNIPPET_MAX_MATCHES:
+            return _cut_snippet(marked)
+        got = _fts_query(
+            conn, f"SELECT snippet({table}, {col}, '[', ']', '...', {int(SNIPPET_TOKENS)}) AS s {where}",
+            args, table)
+        return got[0]["s"] if got else None
+
     def _snippet_for(self, conn: sqlite3.Connection, tier: str, rid: Any,
                      terms: list[str]) -> str | None:
         """A SNIPPET_TOKENS-token snippet of one row, centred on the densest
-        match of ``terms`` (an OR of the query tokens this row matched)."""
+        match of ``terms`` (an OR of the query tokens this row matched); see
+        ``_snippet_of`` for a long row."""
         phrases = [p for p in (_sanitize_fts5_query(t) for t in terms) if p]
         if not phrases:
             return None
         match_q = " OR ".join(phrases)
-        n = str(int(SNIPPET_TOKENS))
-        if tier == "journal":
-            table = "journal_events_fts"
-            sql = ("SELECT snippet(journal_events_fts, 1, '[', ']', '...', " + n + ") AS s "
-                   "FROM journal_events_fts f WHERE journal_events_fts MATCH ? "
-                   # CORE-3 lock: tenant boundary — do not remove.
-                   "AND f.tenant_id = ? AND f.event_id = ?")
-        else:
-            table, col = {"entity": ("entities_fts", 2),
-                          "state": ("state_documents_fts", 1),
-                          "reference": ("reference_documents_fts", 1)}[tier]
-            sql = (f"SELECT snippet({table}, {col}, '[', ']', '...', " + n + ") AS s "
-                   f"FROM {table} f WHERE {table} MATCH ? "
-                   # CORE-3 lock: tenant boundary — do not remove.
-                   "AND f.tenant_id = ? AND f.rowid = ?")
+        table = _SNIPPET_COLS[tier][0]
+        sql = (f"SELECT {_snippet_sql(tier)}1 FROM {table} f WHERE {table} MATCH ? "
+               # CORE-3 lock: tenant boundary — do not remove.
+               f"AND f.tenant_id = ? AND f.{'event_id' if tier == 'journal' else 'rowid'} = ?")
         try:
             got = _fts_query(conn, sql, (match_q, self._tenant_id, rid), table)
+            return self._snippet_of(conn, tier, got[0], match_q) if got else None
         except Exception:
             return None
-        return got[0]["s"] if got else None
 
     @_gate_only("search")
     def _hydrate_hits(self, items: list[tuple[dict[str, Any], list[str]]]
@@ -3634,48 +4430,54 @@ class MemoryClient:
     # ------------------------------------------------------------------
     @_gate_only("search")
     def _name_matches(self, query: str) -> list[dict[str, Any]]:
-        """Stage 0 of multi_record_search: the entities this query NAMES.
+        """Stage 0 of multi_record_search: the records this query NAMES.
 
         Ids-only candidates (``_rid``, no body), best first, each tagged
         ``match``:
 
-        * ``"name"``: ``lower(name)`` equals the ASCII-folded query (index
-          ``entities_tenant_lname``), or, for ``<category>:<name>``, the name
-          after the prefix within that category. Up to NAME_EXACT_MAX rows,
-          newest first.
-        * ``"name_partial"``: up to NAME_PARTIAL_MAX further rows whose NAME
-          column holds the query as a phrase (``name : "<query>"``), ordered by
-          the name-weighted bm25 (NAME_WEIGHT). Only for queries of at most
-          NAME_PARTIAL_MAX_TOKENS words: a question is not a name.
+        * ``"name"``, the whole query: entities whose ``lower(name)`` equals
+          the ASCII-folded query (index ``entities_tenant_lname``), or, for
+          ``<category>:<name>``, the name after the prefix within that
+          category; then state and reference documents whose key is the query.
+          Spaces, hyphens and underscores are one separator ("lab tracker" is
+          ``lab-tracker``). Up to NAME_EXACT_MAX entities, newest first.
+        * ``"name"`` with ``_in``: a record whose whole name is a run of words
+          inside the query ("who is JY"), longest name first, ``_in`` being
+          those words. Read from the first NAME_QUERY_WORDS words, names of up
+          to NAME_PARTIAL_MAX_TOKENS words; a name made only of function words
+          or ordinary two-letter words is not looked for.
+        * ``"name_partial"``: up to NAME_PARTIAL_MAX further entities whose
+          NAME column holds the query as a phrase (``name : "<query>"``),
+          ordered by the name-weighted bm25 (NAME_WEIGHT). Only for queries of
+          at most NAME_PARTIAL_MAX_TOKENS words: a question is not a name.
 
-        Exact or phrase-on-name only: body text never qualifies a row here, so
-        this is not a way around the verify gates for body text. The partial
-        phrase is skipped for a single-token query shorter than 4 chars (the
-        exact probe still runs: "IBM" is a name); everything is skipped for a
-        query longer than an identifier. sqlite's ``lower()`` folds ASCII only, so a
-        non-ASCII name matches case-sensitively in its non-ASCII letters. The
-        shard case (one parent card and many rows whose names contain the
-        parent's name) resolves to the parent: its name is the exact one.
-        CORE-3: every statement carries this client's tenant; the equality is
-        parameterised and the phrase goes through FTS5 string quoting."""
+        Whole names or phrase-on-name only: body text never qualifies a row
+        here, so this is not a way around the verify gates for body text. The
+        partial phrase is skipped for a single-token query shorter than 4
+        chars. sqlite's ``lower()`` folds ASCII only, so a non-ASCII name
+        matches case-sensitively in its non-ASCII letters; a document key
+        matches as typed or in lower case. Every lookup is an equality on an
+        index. CORE-3: every statement carries this client's tenant; the
+        equalities are parameterised and the phrase goes through FTS5 string
+        quoting."""
         q = (query or "").strip()
         if not q or len(q) > _IDENT_MAX_LENGTH:
             return []
-        # V1 panel fix (NOCTURNE): the exact probe runs for every length (IBM,
-        # AWS, Bob are names); only the partial phrase keeps the 4-char guard,
-        # where a short token would phrase-match half the store's names.
+        if any(ch == "\x00" or "\ud800" <= ch <= "\udfff" for ch in q):
+            return []       # no name holds a NUL or half a surrogate pair, and neither can be bound
         name_q, cat_q = q, None
         m = _NAME_PREFIX_RE.match(q)
-        exact: list[dict[str, Any]] = []
+        typed = re.findall(r"[^\W_]+", q)
         with self._storage.connection() as conn:
-            def _exact(name: str, category: str | None) -> list[sqlite3.Row]:
+            def _entities(names: set[str], category: str | None) -> list[sqlite3.Row]:
                 # No ORDER BY in SQL: with one, SQLite (no ANALYZE stats)
                 # drove the probe through entities_updated_at (tenant_id) and
                 # scanned the whole tenant (57 ms at 100k rows) instead of the
-                # one-key lookup on entities_tenant_lname. The few rows that
+                # key lookups on entities_tenant_lname. The few rows that
                 # share a name are ordered here instead.
-                sql = _NAME_EXACT_SQL
-                args: list[Any] = [self._tenant_id, _ascii_fold(name)]
+                names = sorted({_ascii_fold(n) for n in names})
+                sql = _NAME_EXACT_SQL + " IN (" + ",".join("?" * len(names)) + ")"
+                args: list[Any] = [self._tenant_id, *names]
                 if category is not None:
                     sql += " AND lower(category) = ?"
                     args.append(_ascii_fold(category))
@@ -3684,21 +4486,60 @@ class MemoryClient:
                 got = conn.execute(sql, args).fetchall()
                 got.sort(key=lambda r: r["category"])                           # tie: category
                 got.sort(key=lambda r: r["updated_at"] or "", reverse=True)    # newest first
-                return got[:NAME_EXACT_MAX]
+                return got
 
-            rows = _exact(q, None)
+            def _documents(names: set[str]) -> list[dict[str, Any]]:
+                keys = sorted(names | {_ascii_fold(n) for n in names})
+                marks = ",".join("?" * len(keys))
+                return [{"tier": tier, "key": r["key"], "category": None, "rank": 0.0,
+                         "_rid": r["rid"], "match": "name"}
+                        for tier, table, col in (("state", "state_documents", "document_key"),
+                                                 ("reference", "reference_documents", "doc_key"))
+                        for r in conn.execute(
+                            # CORE-3: tenant clause (the primary key's first column).
+                            f"SELECT rowid AS rid, {col} AS key FROM {table} "
+                            f"WHERE tenant_id = ? AND {col} IN ({marks}) LIMIT ?",
+                            (self._tenant_id, *keys, _NAME_EXACT_SCAN))]
+
+            def _entity(r: sqlite3.Row) -> dict[str, Any]:
+                return {"tier": "entity", "key": r["name"], "category": r["category"],
+                        "rank": 0.0, "_rid": r["rid"], "match": "name"}
+
+            rows = _entities({q} | _name_forms(typed), None)
             if not rows and m:
                 # `person:maya patel` -> `maya patel` in category `person`. The
                 # whole query is tried first: names may themselves contain ':'.
                 cat_q, name_q = m.group(1).strip(), m.group(2).strip()
-                rows = _exact(name_q, cat_q)
-            elif rows:
-                m = None   # the whole query is the name; no prefix reading
-            if m is None:
-                name_q, cat_q = q, None
-            exact = [{"tier": "entity", "key": r["name"], "category": r["category"],
-                      "rank": 0.0, "_rid": r["rid"], "match": "name"} for r in rows]
-            seen = {h["_rid"] for h in exact}
+                rows = _entities({name_q} | _name_forms(re.findall(r"[^\W_]+", name_q)), cat_q)
+            exact = [_entity(r) for r in rows[:NAME_EXACT_MAX]]
+            if cat_q is None:
+                exact += _documents({q} | _name_forms(typed))
+            seen = {(h["tier"], h["_rid"]) for h in exact}
+
+            # Whole names inside the query, longest first.
+            inside: list[dict[str, Any]] = []
+            words = typed[:NAME_QUERY_WORDS]
+            runs: dict[str, tuple[int, int, str]] = {}
+            if cat_q is None and len(typed) > 1:
+                from .multi_record import _DF0_FUNCTION, _NEGATION, _STOP
+                plain = _STOP | _DF0_FUNCTION | _NEGATION | _SHORT_WORDS
+                for n in range(min(len(words), len(typed) - 1, NAME_PARTIAL_MAX_TOKENS), 0, -1):
+                    for i in range(len(words) - n + 1):
+                        run = words[i:i + n]
+                        if any(len(w) > 1 and _ascii_fold(w) not in plain for w in run):
+                            for form in _name_forms(run):
+                                runs.setdefault(_ascii_fold(form), (-n, i, " ".join(run)))
+            if runs:
+                found = [(runs[_ascii_fold(r["name"])], _entity(r))
+                         for r in _entities(set(runs), None)]
+                typed_forms = {f for _n, _i, text in runs.values() for f in _name_forms(text.split(" "))}
+                found += [(runs[_ascii_fold(h["key"])], h) for h in _documents(typed_forms)]
+                found.sort(key=lambda x: x[0][:2])      # stable: entities, newest first, lead
+                for (_n, _i, text), h in found:
+                    if (h["tier"], h["_rid"]) not in seen and len(inside) < NAME_EXACT_MAX:
+                        seen.add((h["tier"], h["_rid"]))
+                        inside.append({**h, "_in": text})
+
             partial: list[dict[str, Any]] = []
             short = len(name_q.split()) == 1 and len(name_q) < 4
             if not short and 0 < len(_match_tokens(name_q)) <= NAME_PARTIAL_MAX_TOKENS:
@@ -3721,15 +4562,16 @@ class MemoryClient:
                 )
                 ranks = {r["rid"]: r["rank"] for r in got}
                 for h in exact:
-                    h["rank"] = ranks.get(h["_rid"], 0.0)
+                    if h["tier"] == "entity":
+                        h["rank"] = ranks.get(h["_rid"], 0.0)
                 for r in got:
-                    if r["rid"] in seen or len(partial) >= NAME_PARTIAL_MAX:
+                    if ("entity", r["rid"]) in seen or len(partial) >= NAME_PARTIAL_MAX:
                         continue
-                    seen.add(r["rid"])
+                    seen.add(("entity", r["rid"]))
                     partial.append({"tier": "entity", "key": r["key"],
                                     "category": r["category"], "rank": r["rank"],
                                     "_rid": r["rid"], "match": "name_partial"})
-        return exact + partial
+        return exact + inside + partial
 
     @_gate_only("search")
     def _decorate_hits(self, hits: list[dict[str, Any]], *,

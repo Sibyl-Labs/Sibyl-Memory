@@ -4,6 +4,12 @@ All notable changes to `sibyl-memory-cli` are recorded here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning follows
 [SemVer](https://semver.org/).
 
+## [0.8.1] - 2027-01-01
+
+### Changed
+- Needs sibyl-memory-client 0.12.0 and sibyl-memory-hermes 0.6.3 (and, for the MCP extra,
+  sibyl-memory-mcp 0.6.0), so an update brings the new search. No other change.
+
 ## [0.8.0] - 2026-12-08
 
 Panel review release. Needs sibyl-memory-client 0.11.0 and sibyl-memory-hermes 0.6.2 (and, for

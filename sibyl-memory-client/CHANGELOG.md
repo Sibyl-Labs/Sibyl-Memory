@@ -4,6 +4,68 @@ All notable changes to `sibyl-memory-client` are recorded here. Format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning
 follows [SemVer](https://semver.org/).
 
+## [0.12.0] - 2027-01-01
+
+"True North", a search release. Upgrade all Sibyl Memory packages together (client 0.12.0,
+cli 0.8.1, mcp 0.6.0, hermes 0.6.3, langgraph 0.3.1).
+
+### Changed
+- A search that names a record returns that record first: a short name ("JY"), a name inside a
+  question ("who is JY"), a name typed with spaces for hyphens or underscores, and a state or
+  reference document named by its whole key.
+- **Ranking.** When a query has several words and one of them matches more records than the
+  search depth (200 records, more on a large store), `multi_record_search` (`memory_search`
+  without `tiers`) now ranks a shortlist of the best matches by relevance, with word counts from
+  the whole searched store. Before, such a word counted only for the records within the depth,
+  so the right record could lose credit for words it held. Each word a record holds counts by
+  how rare it is. Repeating a word, a short record, a match in the name and neighboring words
+  add at most twice that. A word weighs the same in every record type.
+  `SIBYL_MEMORY_RANKED_ORDER=0` restores the old order; `SIBYL_MEMORY_RANKED_NEAR=0` turns off
+  the part for neighboring words.
+- In the same case, the result for a small `limit` is the start of the result for a larger one.
+  A `limit` above 10,000 is read as 10,000, as in `search()`.
+- In the same case, on stores up to 4,000 records, hits that hold only the common words of the
+  query are left out when another hit holds much more of it.
+- In the same case, on large stores, a question that contains "not" and has six or more search
+  words is answered instead of refused. The verdict still names the negation.
+- A query no longer comes back empty because one of its words is
+  in no record, because it contains "not", or because no record holds enough of it. When at
+  least half of its words are in the store, `multi_record_search` returns the closest records,
+  each marked `match: "ranked"`, with the verdict `ranked_fallback`, which names the words no
+  record holds. A query with more than half of its words in no record still returns nothing,
+  with the same verdicts as before, and so does a negated query of fewer than six search words.
+  `SIBYL_MEMORY_CLOSEST=0` turns this off.
+- `search()` (and `memory_search` with `tiers`) on a store above 4,000 records returns records
+  holding every word first, then the most relevant records for the query's less common words.
+  Before, when nothing held every word, it searched for one word of the query only.
+- A record that holds a credential is found by the words it shows and returned with the
+  credential masked. Before, one query word missing from it hid it from the whole search. Its
+  place can be lower than that of the same record without the credential.
+- In a file shared by several tenants, the number of records the others hold can change the
+  order of your ranked results. Their records are never returned.
+
+### Security
+- Several ways to learn part of a masked credential by comparing search results are closed:
+  - a record that matches only inside its masked credential is not returned and is replaced by
+    the next visible match;
+  - the `rank` of a prefix hit or of a hit found by part of a word is its place in the list, and
+    prefix results of different record types are merged by place;
+  - a record is checked against the text it shows, without the mask's own words or field names.
+- Not closed: someone who can search a store, and already guesses a whole word of a masked
+  credential exactly, may be able to confirm it from the order or the number of results, mostly
+  when many records hold that credential. Masking limits accidental exposure. It is not access
+  control: do not store credentials in memory.
+
+### Fixed
+- A long record with thousands of matches no longer makes a search take seconds. Above 1,000
+  matches its snippet is cut around the first one.
+- A record that holds a credential and a long run of backslashes no longer slows searches.
+- `multi_record_search` answers a query that holds a NUL character or half a surrogate pair.
+
+### Performance
+- On large stores that hold credentials, each record is checked once per search instead of once
+  per query word, and masked only when a masking rule matches it.
+
 ## [0.11.0] - 2026-12-08
 
 Panel review release. Upgrade all Sibyl Memory packages together (client 0.11.0, cli 0.8.0,

@@ -249,10 +249,16 @@ def test_fragment_windows_never_hit(legacy):
                 continue
             hay = json.dumps(c.list_entities(limit=2000)) + json.dumps(c.read_events(limit=500))
             from sibyl_memory_client.client import _match_tokens
-            if all(t in hay.lower() for t in _match_tokens(w)):
+            if c._refuses(w) or all(t in hay.lower() for t in _match_tokens(w)):
                 continue          # every token of this window is visible text
             assert_no_secret([c.search(w, limit=20), multi_record_search(c, w)])
-            assert not [h for h in c.search(w, limit=20) if "[redacted:" in json.dumps(h)], (name, w)
+            # A masked document may answer for the words it shows (2026-12-29);
+            # the hidden ones must change nothing: same rows as a wrong guess.
+            wrong = re.sub(r"[A-Za-z0-9]+", lambda m: m[0] if m[0].lower() in hay.lower()
+                           else m[0][0] + "".join(rng.choice("qxzjv") for _ in m[0][1:]), w)
+            keys = [[(h["tier"], h["key"], h["category"]) for h in c.search(q, limit=20)]
+                    for q in (w, wrong)]
+            assert keys[0] == keys[1], (name, w, wrong)
 
 
 def test_mask_reads_false_is_the_only_opt_out(tmp_path):

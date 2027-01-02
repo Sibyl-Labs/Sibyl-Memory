@@ -214,6 +214,7 @@ def test_negated_name_query_returns_only_the_name_rows(tmp_path):
     assert [(h["key"], h["match"]) for h in res] == [("Not Invented Here", "name")]
 
 
+@pytest.mark.usefixtures("refuse_long_questions")
 def test_abstained_on_still_wins_over_a_name(tmp_path):
     c = _client(tmp_path)
     c.set_entity("person", "Maya Patel", {"role": "lead"})

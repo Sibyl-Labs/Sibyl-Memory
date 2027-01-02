@@ -1,8 +1,8 @@
 """R2 at recall time (fix round 2026-12-14, P0).
 
-A row hidden for a query (it holds a credential and some query token is not
-visible in its masked rendering) is removed before it is counted, scored, used
-to pick a fallback or given a LIMIT slot. So no field of a search result or a
+A match a masked document does not show (the word is only inside its credential)
+is removed before it is counted, scored, used to pick a fallback or given a
+LIMIT slot; since 2026-12-29 the document still answers for the words it shows. So no field of a search result or a
 verdict can tell "matched only inside a masked credential" from "did not
 match". Before the fix the multi_record_search verdict's
 best_pre_gate_coverage rebuilt a 64-hex key from its last4 in ~470 queries,
@@ -141,7 +141,7 @@ def test_raw_hint_prefilter_is_sound():
     pieces = [lambda: "sk-ant-api03-" + r(40), lambda: "sk-proj-" + r(30), lambda: "sk-" + r(34),
               lambda: "AKIA" + r(16, string.ascii_uppercase + string.digits),
               lambda: "ghp_" + r(36), lambda: "github_pat_" + r(30), lambda: "glpat-" + r(22),
-              lambda: "npm_" + r(36), lambda: "hf_" + r(32), lambda: "xoxb-123456789-" + r(20),
+              lambda: "npm_" + r(36), lambda: "hf_" + r(32), lambda: "xox" "b-123456789-" + r(20),
               lambda: "sk_live_" + r(20), lambda: "whsec_" + r(30), lambda: "AIza" + r(35),
               lambda: "eyJ" + r(20) + ".eyJ" + r(30) + "." + r(20),
               lambda: "Authorization: Bearer " + r(30),
