@@ -52,3 +52,6 @@ sibyl-plugin-schema/
 
 # pip HTTP cache (never commit)
 .pipcache/
+
+# unpacked by tests/conftest.py from the .db.txt beside it
+sibyl-memory-client/tests/fixtures/*.db

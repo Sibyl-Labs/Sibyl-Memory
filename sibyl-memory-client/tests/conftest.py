@@ -26,7 +26,10 @@ Three hermeticity guarantees:
 """
 from __future__ import annotations
 
+import base64
+import os
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -35,6 +38,15 @@ import pytest
 _SRC = str(Path(__file__).resolve().parent.parent / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
+
+# The stores written by older releases are kept as text (zlib, base64), because the Hugging Face
+# mirror refuses binary files. Unpack them next to the text; os.replace keeps parallel runs safe.
+for _packed in (Path(__file__).resolve().parent / "fixtures").glob("*.db.txt"):
+    _db = _packed.with_suffix("")
+    if not _db.exists():
+        _tmp = _db.with_name(f"{_db.name}.{os.getpid()}")
+        _tmp.write_bytes(zlib.decompress(base64.decodebytes(_packed.read_bytes())))
+        os.replace(_tmp, _db)
 
 from sibyl_memory_client.testing import (  # noqa: E402
     TestSigner,
